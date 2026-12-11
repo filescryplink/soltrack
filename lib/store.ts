@@ -1,0 +1,94 @@
+// Raw-scan storage. Claudef's rule for this project: store the raw API
+// responses FIRST, then compose the memo from the stored data — never compute
+// derived numbers inside the prompt / memo step.
+//
+// Backend is Turso when TURSO_DATABASE_URL is set, otherwise a local SQLite
+// file (via @libsql/client `file:` URLs), so judges can run the app with
+// zero extra setup.
+import { createClient, type Client } from "@libsql/client";
+import fs from "node:fs";
+import path from "node:path";
+
+let client: Client | null = null;
+
+export function getDb(): Client {
+  if (client) return client;
+  if (process.env.TURSO_DATABASE_URL) {
+    client = createClient({
+      url: process.env.TURSO_DATABASE_URL,
+      authToken: process.env.TURSO_AUTH_TOKEN,
+    });
+  } else {
+    // On Vercel the filesystem is read-only except /tmp.
+    const filePath = process.env.VERCEL
+      ? "/tmp/soltrack.db"
+      : path.join(process.cwd(), ".data", "soltrack.db");
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    client = createClient({ url: `file:${filePath}` });
+  }
+  return client;
+}
+
+export async function initDb(): Promise<void> {
+  const db = getDb();
+  await db.execute(`CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_address TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    coingecko_token_json TEXT,
+    coingecko_pools_json TEXT,
+    solana_json TEXT,
+    memo_json TEXT
+  )`);
+}
+
+export async function saveScan(input: {
+  tokenAddress: string;
+  coingeckoTokenJson: string;
+  coingeckoPoolsJson: string;
+  solanaJson: string;
+}): Promise<number> {
+  const db = getDb();
+  const res = await db.execute({
+    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json)
+          VALUES (?, ?, ?, ?, ?)`,
+    args: [
+      input.tokenAddress,
+      new Date().toISOString(),
+      input.coingeckoTokenJson,
+      input.coingeckoPoolsJson,
+      input.solanaJson,
+    ],
+  });
+  return Number(res.lastInsertRowid);
+}
+
+export interface StoredScan {
+  id: number;
+  token_address: string;
+  created_at: string;
+  coingecko_token_json: string | null;
+  coingecko_pools_json: string | null;
+  solana_json: string | null;
+  memo_json: string | null;
+}
+
+export async function getScan(id: number): Promise<StoredScan | null> {
+  const db = getDb();
+  const res = await db.execute({
+    sql: `SELECT id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json
+          FROM scans WHERE id = ?`,
+    args: [id],
+  });
+  const row = res.rows[0];
+  if (!row) return null;
+  return row as unknown as StoredScan;
+}
+
+export async function saveScanMemo(id: number, memoJson: string): Promise<void> {
+  const db = getDb();
+  await db.execute({
+    sql: `UPDATE scans SET memo_json = ? WHERE id = ?`,
+    args: [memoJson, id],
+  });
+}

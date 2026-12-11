@@ -1,0 +1,24 @@
+# dependencies
+/node_modules
+
+# next.js
+/.next/
+/out/
+
+# env (never commit real keys)
+/.env
+/.env.local
+/.env.*.local
+!.env.example
+
+# local scan database
+/.data/
+*.db
+*.db-journal
+
+# vercel
+.vercel
+
+# misc
+.DS_Store
+*.log
