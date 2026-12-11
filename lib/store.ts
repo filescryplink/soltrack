@@ -38,8 +38,17 @@ export async function initDb(): Promise<void> {
     coingecko_token_json TEXT,
     coingecko_pools_json TEXT,
     solana_json TEXT,
-    memo_json TEXT
+    memo_json TEXT,
+    fingerprint TEXT
   )`);
+  // Migration for databases created before the fingerprint column existed.
+  const cols = await db.execute(`PRAGMA table_info(scans)`);
+  const hasFingerprint = cols.rows.some(
+    (r) => (r as unknown as { name?: string }).name === "fingerprint",
+  );
+  if (!hasFingerprint) {
+    await db.execute(`ALTER TABLE scans ADD COLUMN fingerprint TEXT`);
+  }
 }
 
 export async function saveScan(input: {
@@ -47,17 +56,19 @@ export async function saveScan(input: {
   coingeckoTokenJson: string;
   coingeckoPoolsJson: string;
   solanaJson: string;
+  fingerprint: string | null;
 }): Promise<number> {
   const db = getDb();
   const res = await db.execute({
-    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json)
-          VALUES (?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint)
+          VALUES (?, ?, ?, ?, ?, ?)`,
     args: [
       input.tokenAddress,
       new Date().toISOString(),
       input.coingeckoTokenJson,
       input.coingeckoPoolsJson,
       input.solanaJson,
+      input.fingerprint,
     ],
   });
   return Number(res.lastInsertRowid);
@@ -71,12 +82,13 @@ export interface StoredScan {
   coingecko_pools_json: string | null;
   solana_json: string | null;
   memo_json: string | null;
+  fingerprint: string | null;
 }
 
 export async function getScan(id: number): Promise<StoredScan | null> {
   const db = getDb();
   const res = await db.execute({
-    sql: `SELECT id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json
+    sql: `SELECT id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint
           FROM scans WHERE id = ?`,
     args: [id],
   });

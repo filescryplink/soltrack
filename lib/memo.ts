@@ -10,7 +10,7 @@ import type {
   CgPoolsResponse,
   CgTokenResponse,
 } from "./coingecko";
-import type { LargestAccount, TokenSupply } from "./solana";
+import type { LargestAccount, MintAuthorities, TokenSupply } from "./solana";
 
 export interface Citation {
   label: string;
@@ -33,6 +33,12 @@ export interface Memo {
   verdictSummary: string;
   lines: MemoLine[];
   flags: RiskFlag[];
+  /** SHA-256 audit fingerprint of the raw data behind this memo. */
+  fingerprint: string | null;
+  /** Gini coefficient across the top 20 holders (null when holder data is missing). */
+  giniTop20: number | null;
+  /** Top 20 holders' share of total supply in percent. */
+  top20Share: number | null;
 }
 
 export interface MemoInput {
@@ -41,6 +47,21 @@ export interface MemoInput {
   pools: CgPoolsResponse;
   largestAccounts: LargestAccount[];
   supply: TokenSupply | null;
+  mintAuthorities: MintAuthorities | null;
+  fingerprint: string | null;
+  scanId: number | null;
+}
+
+/** Gini coefficient (0 = perfectly even, 1 = one holder owns everything). */
+export function giniCoefficient(values: number[]): number | null {
+  const xs = values.filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
+  const n = xs.length;
+  if (n < 2) return null;
+  const sum = xs.reduce((s, v) => s + v, 0);
+  if (sum <= 0) return null;
+  let weighted = 0;
+  for (let i = 0; i < n; i++) weighted += (i + 1) * xs[i];
+  return (2 * weighted) / (n * sum) - (n + 1) / n;
 }
 
 function num(v: string | number | undefined | null): number | null {
@@ -68,7 +89,16 @@ function fmtPct(n: number | null): string {
 }
 
 export function composeMemo(input: MemoInput): Memo {
-  const { tokenAddress, token, pools, largestAccounts, supply } = input;
+  const {
+    tokenAddress,
+    token,
+    pools,
+    largestAccounts,
+    supply,
+    mintAuthorities,
+    fingerprint,
+    scanId,
+  } = input;
   const attr = token.data?.attributes ?? {};
   const poolList: CgPool[] = pools.data ?? [];
   const topPool = poolList[0]?.attributes;
@@ -99,6 +129,8 @@ export function composeMemo(input: MemoInput): Memo {
   // Holder concentration from onchain data (stored, not estimated).
   let top10Share: number | null = null;
   let largestShare: number | null = null;
+  let top20Share: number | null = null;
+  let giniTop20: number | null = null;
   if (totalSupply && totalSupply > 0 && largestAccounts.length > 0) {
     const top10 = largestAccounts.slice(0, 10);
     const top10Sum = top10.reduce(
@@ -108,6 +140,15 @@ export function composeMemo(input: MemoInput): Memo {
     top10Share = (top10Sum / totalSupply) * 100;
     const largest = num(largestAccounts[0]?.uiAmountString);
     largestShare = largest !== null ? (largest / totalSupply) * 100 : null;
+    const top20Sum = largestAccounts
+      .slice(0, 20)
+      .reduce((s, a) => s + (num(a.uiAmountString) ?? 0), 0);
+    top20Share = (top20Sum / totalSupply) * 100;
+    giniTop20 = giniCoefficient(
+      largestAccounts
+        .slice(0, 20)
+        .map((a) => num(a.uiAmountString) ?? 0),
+    );
   }
 
   const name = attr.name ?? "Unknown token";
@@ -145,6 +186,48 @@ export function composeMemo(input: MemoInput): Memo {
           ? `${poolList.length} liquidity pool${poolList.length > 1 ? "s" : ""} found; the largest is ${topPool?.name ?? "unnamed"} on ${poolList[0]?.relationships?.dex?.data?.id ?? "an unknown DEX"}.`
           : `No liquidity pools were found for this token.`,
       citations: [poolCite],
+    },
+    {
+      text:
+        mintAuthorities?.available
+          ? mintAuthorities.mintAuthority === null
+            ? `Mint authority: revoked — no one can mint new tokens. Verified from the mint account bytes on Solana RPC${mintAuthorities.slot !== null ? ` (slot #${mintAuthorities.slot})` : ""}.`
+            : `Mint authority: still set to ${mintAuthorities.mintAuthority} — the mint owner can create new tokens at will.`
+          : `Mint authority: could not be checked — the mint account data was unavailable.`,
+      citations: [solscanCite],
+    },
+    {
+      text:
+        mintAuthorities?.available
+          ? mintAuthorities.freezeAuthority === null
+            ? `Freeze authority: none set — token accounts cannot be frozen.`
+            : `Freeze authority: set to ${mintAuthorities.freezeAuthority} — that authority can freeze any token account.`
+          : `Freeze authority: could not be checked — the mint account data was unavailable.`,
+      citations: [solscanCite],
+    },
+    {
+      text:
+        largestAccounts.length > 0
+          ? giniTop20 !== null && top20Share !== null
+            ? `Top 20 holders own ${top20Share.toFixed(1)}% of supply. Gini coefficient across the top 20 holders is ${giniTop20.toFixed(2)} (0 = perfectly even, 1 = one holder owns everything).`
+            : `Holder concentration beyond the top 10 could not be computed from the available data.`
+          : `Gini coefficient and top-20 share could not be computed — onchain holder data was temporarily unavailable.`,
+      citations: [solscanCite],
+    },
+    {
+      text:
+        fingerprint !== null
+          ? `Audit fingerprint (SHA-256 of the raw CoinGecko + Solana data behind this memo): ${fingerprint.slice(0, 16)}… — recompute it from the stored scan to verify this memo.`
+          : `Audit fingerprint: not available for this scan.`,
+      citations: [
+        {
+          label: "Verify",
+          url:
+            scanId !== null
+              ? `/api/diligence?scanId=${scanId}`
+              : `/api/diligence`,
+        },
+      ],
     },
   ];
 
@@ -208,6 +291,30 @@ export function composeMemo(input: MemoInput): Memo {
       citations: [poolCite],
     });
   }
+  if (mintAuthorities?.available && mintAuthorities.mintAuthority !== null) {
+    flags.push({
+      level: "high",
+      text: `Mint authority is still set — the mint owner can create new tokens at will, diluting holders.`,
+      citations: [solscanCite],
+    });
+  }
+  if (
+    mintAuthorities?.available &&
+    mintAuthorities.freezeAuthority !== null
+  ) {
+    flags.push({
+      level: "caution",
+      text: `Freeze authority is set — that authority can freeze any token account.`,
+      citations: [solscanCite],
+    });
+  }
+  if (giniTop20 !== null && giniTop20 > 0.7) {
+    flags.push({
+      level: "caution",
+      text: `Very uneven holder distribution — Gini coefficient across the top 20 holders is ${giniTop20.toFixed(2)}.`,
+      citations: [solscanCite],
+    });
+  }
   if (flags.length === 0) {
     flags.push({
       level: "info",
@@ -227,7 +334,7 @@ export function composeMemo(input: MemoInput): Memo {
         ? `${cautionCount} caution flag${cautionCount > 1 ? "s" : ""} found — worth a closer look before any decision.`
         : `No major red flags in the checked data.`;
 
-  return { verdict, verdictSummary, lines, flags };
+  return { verdict, verdictSummary, lines, flags, fingerprint, giniTop20, top20Share };
 }
 
 /**
@@ -240,6 +347,8 @@ export function crossCheckMemo(
   pools: CgPoolsResponse,
   largestAccounts: LargestAccount[],
   supply: TokenSupply | null,
+  mintAuthorities: MintAuthorities | null = null,
+  fingerprint: string | null = null,
 ): boolean {
   try {
     const attr = token.data?.attributes ?? {};
@@ -270,6 +379,55 @@ export function crossCheckMemo(
         .reduce((s, a) => s + (num(a.uiAmountString) ?? 0), 0);
       const share = ((top10Sum / totalSupply) * 100).toFixed(1);
       if (!memo.lines[4].text.includes(`${share}%`)) return false;
+    }
+    // Mint authority line must match the stored mint account.
+    if (mintAuthorities) {
+      const mintLine = memo.lines[6]?.text ?? "";
+      if (mintAuthorities.available) {
+        if (mintAuthorities.mintAuthority === null) {
+          if (!mintLine.includes("revoked")) return false;
+        } else if (!mintLine.includes(mintAuthorities.mintAuthority)) {
+          return false;
+        }
+      } else if (!mintLine.includes("could not be checked")) {
+        return false;
+      }
+      const freezeLine = memo.lines[7]?.text ?? "";
+      if (mintAuthorities.available) {
+        if (mintAuthorities.freezeAuthority === null) {
+          if (!freezeLine.includes("none set")) return false;
+        } else if (!freezeLine.includes(mintAuthorities.freezeAuthority)) {
+          return false;
+        }
+      } else if (!freezeLine.includes("could not be checked")) {
+        return false;
+      }
+    }
+    // Gini / top-20 line must match the stored accounts.
+    if (largestAccounts.length > 0 && totalSupply && totalSupply > 0) {
+      const gini = giniCoefficient(
+        largestAccounts.slice(0, 20).map((a) => num(a.uiAmountString) ?? 0),
+      );
+      const top20Sum = largestAccounts
+        .slice(0, 20)
+        .reduce((s, a) => s + (num(a.uiAmountString) ?? 0), 0);
+      const top20 = ((top20Sum / totalSupply) * 100).toFixed(1);
+      const giniLine = memo.lines[8]?.text ?? "";
+      if (gini !== null) {
+        if (!giniLine.includes(gini.toFixed(2))) return false;
+        if (!giniLine.includes(`${top20}%`)) return false;
+      }
+    } else if (
+      largestAccounts.length === 0 &&
+      !(memo.lines[8]?.text ?? "").includes("could not be computed")
+    ) {
+      return false;
+    }
+    // Fingerprint line must carry the fingerprint of the stored data.
+    if (fingerprint !== null) {
+      if (memo.fingerprint !== fingerprint) return false;
+      if (!(memo.lines[9]?.text ?? "").includes(fingerprint.slice(0, 16)))
+        return false;
     }
     return true;
   } catch {

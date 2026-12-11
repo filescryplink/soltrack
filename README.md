@@ -19,17 +19,24 @@ to the source page it came from** — nothing is invented.
 
 1. **Fetch.** The API route calls the CoinGecko onchain endpoints
    (`/onchain/networks/solana/tokens/{address}` and `.../tokens/{address}/pools`)
-   and Solana RPC (`getTokenLargestAccounts`, `getTokenSupply`) in parallel.
+   and Solana RPC (`getTokenLargestAccounts`, `getTokenSupply`,
+   `getAccountInfo` for the mint account) in parallel.
 2. **Store raw data first.** The raw JSON responses are written to the database
    (Turso when configured, otherwise a local SQLite file) before anything else
    happens.
-3. **Compose from stored data.** The memo is composed only from the stored rows —
-   never from numbers computed inside a prompt.
-4. **Cross-check.** Every number in the memo is verified against the stored JSON.
+3. **Fingerprint.** A SHA-256 hash of the canonical raw data (the *audit
+   fingerprint*) is stored with the scan.
+4. **Compose from stored data.** The memo is composed only from the stored rows —
+   never from numbers computed inside a prompt. It includes a mint/freeze
+   authority audit (read from the mint account bytes) and a Gini coefficient
+   across the top 20 holders when holder data is available.
+5. **Cross-check.** Every number in the memo is verified against the stored JSON.
    A mismatch aborts the scan instead of showing a wrong figure.
-5. **Report.** The UI shows the memo with a verdict (High risk / Proceed with
+6. **Report.** The UI shows the memo with a verdict (High risk / Proceed with
    caution / No major red flags), risk flags, top holders and top pools — each
-   with citation links to CoinGecko, GeckoTerminal and Solscan.
+   with citation links to CoinGecko, GeckoTerminal and Solscan. The audit
+   fingerprint is shown with a **Verify** button that recomputes it from the
+   stored scan (`GET /api/diligence?scanId=N`).
 
 ## Run locally
 
@@ -81,12 +88,33 @@ Solana onchain data is the second half of the analysis, read directly from
 Solana RPC:
 
 - `getTokenLargestAccounts` — the top 20 holder wallets, used to compute the
-  top-10 holder concentration and the single largest holder share.
+  top-10 holder concentration, the top-20 share and the Gini coefficient
+  across the top 20 holders. (Public RPC endpoints rate-limit this method from
+  shared IPs; when it fails SolTrack says so honestly instead of inventing
+  holder numbers.)
 - `getTokenSupply` — total token supply, the denominator for every holder
   percentage.
+- `getAccountInfo` on the mint account — the mint authority and freeze
+  authority are parsed straight from the SPL Token mint account bytes
+  (option flag + 32-byte pubkey each). A revoked mint authority means no one
+  can mint new tokens; a set freeze authority means that authority can freeze
+  any token account. No third-party flag is trusted for this.
 
 Holder concentration is the main onchain risk signal in the memo. Solscan links
 are provided for the token and every listed wallet.
+
+## Verify a memo (audit fingerprint)
+
+Every scan stores a SHA-256 fingerprint of the exact raw CoinGecko + Solana
+data the memo was built from. Recompute it from the stored scan:
+
+```bash
+curl "https://soltrack.kryex.xyz/api/diligence?scanId=3"
+# {"scanId":3,"tokenAddress":"...","fingerprint":"...","match":true}
+```
+
+`match: true` proves the memo's numbers come from exactly the stored data —
+nothing was edited or invented after the fetch.
 
 ## Screenshots
 

@@ -89,3 +89,98 @@ export async function getTokenSupply(mint: string): Promise<{
 }> {
   return (await rpc("getTokenSupply", [mint])) as { value: TokenSupply };
 }
+
+const BASE58_ALPHABET =
+  "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** Encode bytes as a base58 string (Solana pubkey format). */
+export function base58Encode(source: Uint8Array): string {
+  if (source.length === 0) return "";
+  let zeroes = 0;
+  let pbegin = 0;
+  while (pbegin !== source.length && source[pbegin] === 0) {
+    pbegin++;
+    zeroes++;
+  }
+  const size = (((source.length - pbegin) * 138) / 100 + 1) >>> 0;
+  const b58 = new Uint8Array(size);
+  let length = 0;
+  while (pbegin !== source.length) {
+    let carry = source[pbegin];
+    let i = 0;
+    for (
+      let it = size - 1;
+      (carry !== 0 || i < length) && it !== -1;
+      it--, i++
+    ) {
+      carry += (256 * b58[it]) >>> 0;
+      b58[it] = carry % 58 >>> 0;
+      carry = (carry / 58) >>> 0;
+    }
+    length = i;
+    pbegin++;
+  }
+  let it = size - length;
+  while (it !== size && b58[it] === 0) it++;
+  let str = "1".repeat(zeroes);
+  for (; it < size; ++it) str += BASE58_ALPHABET.charAt(b58[it]);
+  return str;
+}
+
+export interface MintAuthorities {
+  /** True when the mint account data was actually read. */
+  available: boolean;
+  /** Base58 mint authority, null when revoked. Null with available=false means unknown. */
+  mintAuthority: string | null;
+  /** Base58 freeze authority, null when none set. */
+  freezeAuthority: string | null;
+  slot: number | null;
+  rawBase64: string | null;
+}
+
+/**
+ * Read the SPL Token mint account directly from RPC and parse its
+ * authorities. Mint layout (82 bytes): mintAuthorityOption u32 @0,
+ * mintAuthority pubkey @4, supply u64 @36, decimals u8 @44,
+ * isInitialized u8 @45, freezeAuthorityOption u32 @46,
+ * freezeAuthority pubkey @50. A null authority means it was revoked
+ * (mint) or never set (freeze) — verified from the raw bytes, not a
+ * third-party flag.
+ */
+export async function getMintAuthorities(
+  mint: string,
+): Promise<MintAuthorities> {
+  const res = (await rpc("getAccountInfo", [
+    mint,
+    { encoding: "base64" },
+  ])) as {
+    context?: { slot?: number };
+    value: { data?: [string, string] } | null;
+  };
+  const slot = res.context?.slot ?? null;
+  const data = res.value?.data?.[0] ?? null;
+  if (!data) {
+    return {
+      available: false,
+      mintAuthority: null,
+      freezeAuthority: null,
+      slot,
+      rawBase64: null,
+    };
+  }
+  const bytes = Buffer.from(data, "base64");
+  if (bytes.length < 82) {
+    throw new Error("Mint account data too short to parse authorities");
+  }
+  const mintOpt = bytes.readUInt32LE(0);
+  const freezeOpt = bytes.readUInt32LE(46);
+  return {
+    available: true,
+    mintAuthority:
+      mintOpt === 1 ? base58Encode(bytes.subarray(4, 36)) : null,
+    freezeAuthority:
+      freezeOpt === 1 ? base58Encode(bytes.subarray(50, 82)) : null,
+    slot,
+    rawBase64: data,
+  };
+}

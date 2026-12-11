@@ -23,6 +23,16 @@ interface Memo {
   verdictSummary: string;
   lines: MemoLine[];
   flags: RiskFlag[];
+  fingerprint: string | null;
+  giniTop20: number | null;
+  top20Share: number | null;
+}
+
+interface MintAuthorities {
+  available: boolean;
+  mintAuthority: string | null;
+  freezeAuthority: string | null;
+  slot: number | null;
 }
 
 interface TokenAttrs {
@@ -51,6 +61,8 @@ interface ScanResult {
   pools: { attributes?: PoolAttrs }[];
   largestAccounts: { address: string; uiAmountString: string }[];
   supply: { uiAmountString: string } | null;
+  mintAuthorities: MintAuthorities | null;
+  fingerprint: string | null;
   memo: Memo;
 }
 
@@ -95,6 +107,26 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<null | {
+    match: boolean;
+    fingerprint: string | null;
+  }>(null);
+
+  async function verify(scanId: number) {
+    setVerifying(true);
+    setVerifyResult(null);
+    try {
+      const res = await fetch(`/api/diligence?scanId=${scanId}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Verify failed");
+      setVerifyResult({ match: data.match, fingerprint: data.fingerprint });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Verify failed");
+    } finally {
+      setVerifying(false);
+    }
+  }
 
   async function analyze(addr: string) {
     const trimmed = addr.trim();
@@ -102,6 +134,7 @@ export default function Home() {
     setLoading(true);
     setError(null);
     setResult(null);
+    setVerifyResult(null);
     try {
       const res = await fetch("/api/diligence", {
         method: "POST",
@@ -343,6 +376,39 @@ export default function Home() {
                   ))}
                 </tbody>
               </table>
+            </>
+          )}
+
+          {result.fingerprint && (
+            <>
+              <h3>Audit fingerprint</h3>
+              <p className="fingerprint">
+                <code title={result.fingerprint}>{result.fingerprint}</code>
+              </p>
+              <p className="muted">
+                SHA-256 of the raw CoinGecko + Solana data behind this memo.
+                Recompute it from the stored scan to prove no number was
+                edited after the fetch.
+              </p>
+              <button
+                type="button"
+                className="verify-btn"
+                disabled={verifying}
+                onClick={() => verify(result.scanId)}
+              >
+                {verifying ? "Verifying…" : "Verify fingerprint"}
+              </button>
+              {verifyResult && (
+                <p
+                  className={
+                    verifyResult.match ? "verify-ok" : "verify-bad"
+                  }
+                >
+                  {verifyResult.match
+                    ? "✓ Fingerprint matches the stored raw data — this memo is verified."
+                    : "✗ Fingerprint MISMATCH — the stored data does not match this memo."}
+                </p>
+              )}
             </>
           )}
 
