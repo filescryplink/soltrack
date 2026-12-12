@@ -69,6 +69,21 @@ file (`.data/soltrack.db`, `/tmp/soltrack.db` on Vercel), so judges can run the
 app with zero extra setup. Never commit `.env` or any real key — `.env` is in
 `.gitignore` and only `.env.example` is tracked.
 
+### Creating the database tables
+
+The app creates the `scans` table automatically on the first scan
+(`initDb()` in `lib/store.ts`), but you can also create it explicitly:
+
+```bash
+TURSO_DATABASE_URL=<redacted> TURSO_AUTH_TOKEN=<redacted> node scripts/create-tables.mjs
+```
+
+With no Turso variables set, the script creates the table in the local
+`.data/soltrack.db` instead. It prints the table schema as proof. The table
+stores one row per scan: token address, creation time, the raw CoinGecko
+token/pool responses, the raw Solana data, the composed memo and the audit
+fingerprint.
+
 ## How CoinGecko API is used
 
 CoinGecko API is the core data source of SolTrack:
