@@ -142,6 +142,20 @@ a { color: var(--link); }
   margin: 10px 6px 2px;
 }
 
+.load-more-btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 7px 10px;
+  margin: 6px 6px 2px;
+  cursor: pointer;
+}
+
+.load-more-btn:hover { background: var(--surface); color: var(--text); }
+.load-more-btn:disabled { opacity: 0.5; cursor: default; }
+
 .history-list {
   flex: 1;
   overflow-y: auto;

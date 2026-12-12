@@ -86,6 +86,9 @@ interface HistoryItem {
   verdict: string | null;
 }
 
+/** History page size; "Load more" fetches the next page by cursor. */
+const PAGE_SIZE = 20;
+
 const EXAMPLES = [
   {
     label: "USDC",
@@ -223,6 +226,9 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [historyError, setHistoryError] = useState(false);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [privateHistoryHasMore, setPrivateHistoryHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [input, setInput] = useState("");
   // Private mode: the scan is stored but kept out of the public history,
   // protected by a user-chosen password (kept in memory only, never saved
@@ -264,11 +270,15 @@ export default function Home() {
   // scan — no polling.
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/diligence?history=1&limit=50")
+    fetch(`/api/diligence?history=1&limit=${PAGE_SIZE}`)
       .then(async (res) => {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? "History failed");
-        if (!cancelled) setHistory(data.scans as HistoryItem[]);
+        if (!cancelled) {
+          const scans = data.scans as HistoryItem[];
+          setHistory(scans);
+          setHistoryHasMore(scans.length === PAGE_SIZE);
+        }
       })
       .catch(() => {
         if (!cancelled) setHistoryError(true);
@@ -298,9 +308,59 @@ export default function Home() {
       name: r.token?.name ?? null,
       verdict: r.memo.verdict,
     };
-    setHistory((prev) =>
-      [item, ...prev.filter((h) => h.id !== item.id)].slice(0, 50),
-    );
+    setHistory((prev) => [item, ...prev.filter((h) => h.id !== item.id)]);
+  }
+
+  async function loadMoreHistory() {
+    const last = history[history.length - 1];
+    if (!last || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(
+        `/api/diligence?history=1&limit=${PAGE_SIZE}&before=${last.id}`,
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "History failed");
+      const scans = data.scans as HistoryItem[];
+      setHistory((prev) => [
+        ...prev,
+        ...scans.filter((s) => !prev.some((h) => h.id === s.id)),
+      ]);
+      setHistoryHasMore(scans.length === PAGE_SIZE);
+    } catch {
+      setHistoryError(true);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  async function loadMorePrivateHistory() {
+    if (!privateHistory || loadingMore) return;
+    const last = privateHistory[privateHistory.length - 1];
+    if (!last) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch("/api/diligence/private-history", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: unlockedPassword, before: last.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Could not load history");
+      const scans = data.scans as HistoryItem[];
+      setPrivateHistory((prev) =>
+        prev
+          ? [...prev, ...scans.filter((s) => !prev.some((h) => h.id === s.id))]
+          : prev,
+      );
+      setPrivateHistoryHasMore(scans.length === PAGE_SIZE);
+    } catch (e) {
+      setPrivateHistoryError(
+        e instanceof Error ? e.message : "Could not load history",
+      );
+    } finally {
+      setLoadingMore(false);
+    }
   }
 
   async function analyze(addr: string, force = false) {
@@ -347,9 +407,7 @@ export default function Home() {
           verdict: r.memo.verdict,
         };
         setPrivateHistory((prev) =>
-          prev
-            ? [item, ...prev.filter((h) => h.id !== item.id)].slice(0, 50)
-            : prev,
+          prev ? [item, ...prev.filter((h) => h.id !== item.id)] : prev,
         );
       }
     } catch (e) {
@@ -437,7 +495,9 @@ export default function Home() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Could not load history");
-      setPrivateHistory(data.scans as HistoryItem[]);
+      const scans = data.scans as HistoryItem[];
+      setPrivateHistory(scans);
+      setPrivateHistoryHasMore(scans.length === PAGE_SIZE);
       setUnlockedPassword(privateHistoryPassword);
       setPrivateHistoryPassword("");
     } catch (e) {
@@ -598,6 +658,16 @@ export default function Home() {
                   />
                 </button>
               ))}
+              {historyHasMore && (
+                <button
+                  type="button"
+                  className="load-more-btn"
+                  disabled={loadingMore}
+                  onClick={loadMoreHistory}
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </button>
+              )}
             </nav>
           </>
         ) : (
@@ -641,6 +711,16 @@ export default function Home() {
                   />
                 </button>
               ))}
+              {privateHistoryHasMore && (
+                <button
+                  type="button"
+                  className="load-more-btn"
+                  disabled={loadingMore}
+                  onClick={loadMorePrivateHistory}
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </button>
+              )}
             </nav>
             <button
               type="button"

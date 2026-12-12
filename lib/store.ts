@@ -222,15 +222,19 @@ export interface ScanSummary {
  * large (possibly encrypted) payload columns never leave the database.
  * Private scans are excluded — they never appear in the public history.
  */
-export async function listRecentScans(limit = 50): Promise<ScanSummary[]> {
+export async function listRecentScans(
+  limit = 50,
+  beforeId?: number,
+): Promise<ScanSummary[]> {
   const db = getDb();
   const res = await db.execute({
     sql: `SELECT id, token_address, created_at, symbol, name, verdict
           FROM scans
           WHERE memo_json IS NOT NULL AND is_private = 0
+            AND (? IS NULL OR id < ?)
           ORDER BY id DESC
           LIMIT ?`,
-    args: [limit],
+    args: [beforeId ?? null, beforeId ?? null, limit],
   });
   return res.rows as unknown as ScanSummary[];
 }
@@ -264,15 +268,17 @@ export async function getLatestScanForToken(
 export async function listPrivateScansByTag(
   tag: string,
   limit = 50,
+  beforeId?: number,
 ): Promise<ScanSummary[]> {
   const db = getDb();
   const res = await db.execute({
     sql: `SELECT id, token_address, created_at, symbol, name, verdict
           FROM scans
           WHERE memo_json IS NOT NULL AND is_private = 1 AND password_tag = ?
+            AND (? IS NULL OR id < ?)
           ORDER BY id DESC
           LIMIT ?`,
-    args: [tag, limit],
+    args: [tag, beforeId ?? null, beforeId ?? null, limit],
   });
   return res.rows as unknown as ScanSummary[];
 }

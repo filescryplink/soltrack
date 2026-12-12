@@ -127,7 +127,11 @@ async function handleGet(req: Request) {
     const limit = Number.isInteger(rawLimit)
       ? Math.min(50, Math.max(1, rawLimit))
       : 50;
-    const rows = await listRecentScans(limit);
+    // Cursor for "load more": only scans older than this ID.
+    const rawBefore = Number(url.searchParams.get("before"));
+    const before =
+      Number.isInteger(rawBefore) && rawBefore > 0 ? rawBefore : undefined;
+    const rows = await listRecentScans(limit, before);
     return NextResponse.json({
       scans: rows.map((r) => ({
         id: r.id,

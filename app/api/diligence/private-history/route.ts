@@ -20,7 +20,7 @@ export async function POST(req: Request) {
       { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } },
     );
   }
-  let body: { password?: unknown } = {};
+  let body: { password?: unknown; before?: unknown } = {};
   try {
     body = await req.json();
   } catch {
@@ -33,9 +33,16 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
+  // Cursor for "load more": only scans older than this ID.
+  const before =
+    typeof body.before === "number" &&
+    Number.isInteger(body.before) &&
+    body.before > 0
+      ? body.before
+      : undefined;
   try {
     await initDb();
-    const rows = await listPrivateScansByTag(passwordTag(password), 50);
+    const rows = await listPrivateScansByTag(passwordTag(password), 20, before);
     return NextResponse.json({
       scans: rows.map((r) => ({
         id: r.id,
