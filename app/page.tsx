@@ -202,7 +202,9 @@ function StopIcon() {
 }
 
 export default function Home() {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // Sidebar starts closed on first visit (all screen sizes); the hamburger
+  // in the topbar opens it.
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [historyError, setHistoryError] = useState(false);
   const [input, setInput] = useState("");
@@ -220,13 +222,6 @@ export default function Home() {
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-
-  // Sidebar starts closed on small screens, open on desktop.
-  useEffect(() => {
-    if (window.matchMedia("(max-width: 860px)").matches) {
-      setSidebarOpen(false);
-    }
-  }, []);
 
   // History is fetched once on load, then kept in sync locally after each
   // scan — no polling.
