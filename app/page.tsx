@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 interface Citation {
   label: string;
@@ -57,6 +57,9 @@ interface PoolAttrs {
 interface ScanResult {
   scanId: number;
   tokenAddress: string;
+  createdAt: string;
+  source: "live" | "cache" | "history";
+  cacheAgeSec: number;
   token: TokenAttrs | null;
   pools: { attributes?: PoolAttrs }[];
   largestAccounts: { address: string; uiAmountString: string }[];
@@ -70,6 +73,15 @@ interface ScanResult {
   change24h?: number | null;
   fingerprint: string | null;
   memo: Memo;
+}
+
+interface HistoryItem {
+  id: number;
+  tokenAddress: string;
+  createdAt: string;
+  symbol: string | null;
+  name: string | null;
+  verdict: string | null;
 }
 
 const EXAMPLES = [
@@ -97,6 +109,35 @@ function fmtUsdNum(n: number): string {
   return `$${n.toFixed(2)}`;
 }
 
+function shortAddr(a: string): string {
+  return a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a;
+}
+
+function fmtDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function fmtAge(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.round(sec / 60)}m`;
+  if (sec < 86400) return `${Math.round(sec / 3600)}h`;
+  return `${Math.round(sec / 86400)}d`;
+}
+
+function verdictLabel(v: string | null | undefined): string {
+  if (v === "high-risk") return "High risk";
+  if (v === "caution") return "Caution";
+  if (v === "no-major-red-flags") return "No major red flags";
+  return "Scanned";
+}
+
 function Cites({ citations }: { citations: Citation[] }) {
   return (
     <span className="cites">
@@ -112,16 +153,209 @@ function Cites({ citations }: { citations: Citation[] }) {
   );
 }
 
+function HamburgerIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M4 7h16M4 12h16M4 17h16"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 5v14M5 12h14"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function SendIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 19V5m0 0-6 6m6-6 6 6"
+        stroke="currentColor"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function StopIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="6" y="6" width="12" height="12" rx="2" />
+    </svg>
+  );
+}
+
 export default function Home() {
-  const [address, setAddress] = useState("");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState(false);
+  const [input, setInput] = useState("");
+  const [threadAddress, setThreadAddress] = useState<string | null>(null);
+  const [result, setResult] = useState<ScanResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<ScanResult | null>(null);
+  const [activeScanId, setActiveScanId] = useState<number | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<null | {
     match: boolean;
     fingerprint: string | null;
   }>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // Sidebar starts closed on small screens, open on desktop.
+  useEffect(() => {
+    if (window.matchMedia("(max-width: 860px)").matches) {
+      setSidebarOpen(false);
+    }
+  }, []);
+
+  // History is fetched once on load, then kept in sync locally after each
+  // scan — no polling.
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/diligence?history=1&limit=50")
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? "History failed");
+        if (!cancelled) setHistory(data.scans as HistoryItem[]);
+      })
+      .catch(() => {
+        if (!cancelled) setHistoryError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [threadAddress, loading, result, error]);
+
+  function closeSidebarOnMobile() {
+    if (window.matchMedia("(max-width: 860px)").matches) {
+      setSidebarOpen(false);
+    }
+  }
+
+  function rememberInHistory(r: ScanResult) {
+    const item: HistoryItem = {
+      id: r.scanId,
+      tokenAddress: r.tokenAddress,
+      createdAt: r.createdAt,
+      symbol: r.token?.symbol ?? null,
+      name: r.token?.name ?? null,
+      verdict: r.memo.verdict,
+    };
+    setHistory((prev) =>
+      [item, ...prev.filter((h) => h.id !== item.id)].slice(0, 50),
+    );
+  }
+
+  async function analyze(addr: string, force = false) {
+    const trimmed = addr.trim();
+    if (!trimmed) return;
+    // One request at a time: sending a new scan cancels the previous one.
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setThreadAddress(trimmed);
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    setVerifyResult(null);
+    try {
+      const res = await fetch("/api/diligence", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address: trimmed, force }),
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Scan failed");
+      const r = data as ScanResult;
+      setResult(r);
+      setActiveScanId(r.scanId);
+      rememberInHistory(r);
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      setError(e instanceof Error ? e.message : "Scan failed");
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
+  async function openHistory(item: HistoryItem) {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setThreadAddress(item.tokenAddress);
+    setActiveScanId(item.id);
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    setVerifyResult(null);
+    closeSidebarOnMobile();
+    try {
+      // Stored scan only — the server makes no CoinGecko/Solana calls.
+      const res = await fetch(`/api/diligence?scanId=${item.id}&view=full`, {
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Could not load scan");
+      setResult(data as ScanResult);
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      setError(e instanceof Error ? e.message : "Could not load scan");
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
+  function newScan() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setThreadAddress(null);
+    setResult(null);
+    setError(null);
+    setVerifyResult(null);
+    setActiveScanId(null);
+    setLoading(false);
+    setInput("");
+    closeSidebarOnMobile();
+    inputRef.current?.focus();
+  }
+
+  function stop() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoading(false);
+  }
 
   async function verify(scanId: number) {
     setVerifying(true);
@@ -138,39 +372,13 @@ export default function Home() {
     }
   }
 
-  async function analyze(addr: string) {
-    const trimmed = addr.trim();
-    if (!trimmed) return;
-    setLoading(true);
-    setError(null);
-    setResult(null);
-    setVerifyResult(null);
-    try {
-      const res = await fetch("/api/diligence", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ address: trimmed }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Scan failed");
-      setResult(data as ScanResult);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Scan failed");
-    } finally {
-      setLoading(false);
-    }
-  }
-
   const t = result?.token;
-  // FIX 4: use the computed 24h change (token level, else max-reserve
-  // pool); fall back to the raw token field only if it is absent.
   const change24h =
     result?.change24h !== undefined && result?.change24h !== null
       ? result.change24h
       : t?.price_change_percentage?.h24
         ? Number(t.price_change_percentage.h24)
         : null;
-  // FIX 3: use the computed total liquidity (sum of pool reserves).
   const liquidityUsd =
     result?.liquidityUsd !== undefined && result?.liquidityUsd !== null
       ? result.liquidityUsd
@@ -184,271 +392,411 @@ export default function Home() {
         100
       : null;
 
+  const hasThread = threadAddress !== null;
+
   return (
-    <main className="wrap">
-      <header>
-        <h1>
-          SolTrack <span className="badge">AI Agents · Long Tail</span>
-        </h1>
-        <p className="tagline">
-          Solana token due-diligence agent. Paste a token address — SolTrack
-          pulls live CoinGecko market data and onchain holder data, then writes
-          a short memo where every number links to its source.
-        </p>
-      </header>
+    <div className={`shell ${sidebarOpen ? "sidebar-open" : "sidebar-closed"}`}>
+      <aside className="sidebar" aria-label="Scan history">
+        <div className="sidebar-top">
+          <div className="brand">
+            <span className="logo" aria-hidden="true">S</span>
+            <span className="brand-name">SolTrack</span>
+          </div>
+          <button type="button" className="new-scan" onClick={newScan}>
+            <PlusIcon /> New scan
+          </button>
+        </div>
 
-      <form
-        className="ask"
-        onSubmit={(e) => {
-          e.preventDefault();
-          analyze(address);
-        }}
-      >
-        <input
-          value={address}
-          onChange={(e) => setAddress(e.target.value)}
-          placeholder="Paste a Solana token address, e.g. DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
-          spellCheck={false}
-          autoComplete="off"
+        <p className="history-label">History</p>
+        <nav className="history-list">
+          {history.length === 0 && !historyError && (
+            <p className="history-empty">
+              No scans yet. Paste a token address to run your first check.
+            </p>
+          )}
+          {historyError && (
+            <p className="history-empty">History could not be loaded.</p>
+          )}
+          {history.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`history-item ${item.id === activeScanId ? "active" : ""}`}
+              onClick={() => openHistory(item)}
+              title={`${item.name ?? ""} ${item.tokenAddress}`}
+            >
+              <span className="history-main">
+                <span className="history-title">
+                  {item.symbol ?? item.name ?? shortAddr(item.tokenAddress)}
+                  {item.name &&
+                  item.symbol &&
+                  item.name.toLowerCase() !== item.symbol.toLowerCase() ? (
+                    <span className="history-name"> · {item.name}</span>
+                  ) : null}
+                </span>
+                <span className="history-sub">
+                  {shortAddr(item.tokenAddress)} · {fmtDateTime(item.createdAt)}
+                </span>
+              </span>
+              <span
+                className={`verdict-dot dot-${item.verdict ?? "none"}`}
+                title={verdictLabel(item.verdict)}
+                aria-label={verdictLabel(item.verdict)}
+              />
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-footer">
+          <p>
+            Long Tail hackathon · AI Agents track.
+            <br />
+            Market data: CoinGecko API. Onchain data: Solana RPC.
+          </p>
+        </div>
+      </aside>
+
+      {sidebarOpen && (
+        <button
+          type="button"
+          className="scrim"
+          aria-hidden="true"
+          tabIndex={-1}
+          onClick={() => setSidebarOpen(false)}
         />
-        <button type="submit" disabled={loading || !address.trim()}>
-          {loading ? "Analyzing…" : "Analyze token"}
-        </button>
-      </form>
+      )}
 
-      <div className="examples">
-        Try:{" "}
-        {EXAMPLES.map((ex) => (
+      <div className="main">
+        <header className="topbar">
           <button
-            key={ex.label}
             type="button"
-            className="chip"
-            disabled={loading}
-            onClick={() => {
-              setAddress(ex.address);
-              analyze(ex.address);
+            className="icon-btn"
+            aria-label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+            aria-expanded={sidebarOpen}
+            onClick={() => setSidebarOpen((o) => !o)}
+          >
+            <HamburgerIcon />
+          </button>
+          <span className="topbar-title">
+            SolTrack <span className="badge">AI Agents · Long Tail</span>
+          </span>
+          <button type="button" className="icon-btn" aria-label="New scan" onClick={newScan}>
+            <PlusIcon />
+          </button>
+        </header>
+
+        <div className="messages" ref={scrollRef}>
+          {!hasThread && (
+            <div className="empty">
+              <span className="logo logo-lg" aria-hidden="true">S</span>
+              <h1>What token should I check?</h1>
+              <p>
+                Paste a Solana token address. SolTrack pulls live CoinGecko
+                market data and onchain holder data, then writes a short memo
+                where every number links to its source.
+              </p>
+              <div className="examples">
+                {EXAMPLES.map((ex) => (
+                  <button
+                    key={ex.label}
+                    type="button"
+                    className="chip"
+                    onClick={() => analyze(ex.address)}
+                  >
+                    Check {ex.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {hasThread && (
+            <div className="thread">
+              <div className="msg msg-user">
+                <div className="bubble bubble-user">{threadAddress}</div>
+              </div>
+
+              {loading && (
+                <div className="msg msg-assistant">
+                  <div className="assistant-body">
+                    <p className="loading">
+                      <span className="pulse-dot" aria-hidden="true" />
+                      Fetching CoinGecko market data and Solana onchain data…
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {error && !loading && (
+                <div className="msg msg-assistant">
+                  <div className="assistant-body">
+                    <p className="error">{error}</p>
+                  </div>
+                </div>
+              )}
+
+              {result && t && !loading && (
+                <div className="msg msg-assistant">
+                  <div className="assistant-body report">
+                    {result.source !== "live" && (
+                      <div className="cache-banner">
+                        <span>
+                          {result.source === "cache"
+                            ? `Cached result — scanned ${fmtDateTime(result.createdAt)} (${fmtAge(result.cacheAgeSec)} ago). Data is as of that scan, not live.`
+                            : `Saved scan from ${fmtDateTime(result.createdAt)} — shown from stored data, no new API calls.`}
+                        </span>
+                        <button
+                          type="button"
+                          className="rescan-btn"
+                          onClick={() => analyze(result.tokenAddress, true)}
+                        >
+                          Rescan live
+                        </button>
+                      </div>
+                    )}
+
+                    <h2>
+                      {t.name ?? "Unknown token"} ({t.symbol ?? "?"})
+                    </h2>
+                    <p className="addr">
+                      <a
+                        href={`https://solscan.io/token/${result.tokenAddress}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {result.tokenAddress}
+                      </a>{" "}
+                      · Scan #{result.scanId} · {fmtDateTime(result.createdAt)} ·
+                      raw data stored, memo verified against stored data
+                    </p>
+
+                    <div className="stats">
+                      <div className="stat">
+                        <span>Price</span>
+                        <strong>
+                          {t.price_usd ? `$${Number(t.price_usd).toFixed(6)}` : "n/a"}
+                        </strong>
+                      </div>
+                      <div className="stat">
+                        <span>24h change</span>
+                        <strong className={change24h !== null && change24h < 0 ? "neg" : "pos"}>
+                          {change24h !== null
+                            ? `${change24h >= 0 ? "+" : ""}${change24h.toFixed(2)}%`
+                            : "n/a"}
+                        </strong>
+                      </div>
+                      <div className="stat">
+                        <span>Market cap</span>
+                        <strong>{fmtUsd(t.market_cap_usd)}</strong>
+                      </div>
+                      <div className="stat">
+                        <span>FDV</span>
+                        <strong>{fmtUsd(t.fdv_usd)}</strong>
+                      </div>
+                      <div className="stat">
+                        <span>Liquidity</span>
+                        <strong>
+                          {liquidityUsd !== null
+                            ? fmtUsdNum(liquidityUsd)
+                            : fmtUsd(t.total_reserve_in_usd)}
+                        </strong>
+                      </div>
+                      <div className="stat">
+                        <span>24h volume</span>
+                        <strong>{fmtUsd(t.volume_usd?.h24)}</strong>
+                      </div>
+                    </div>
+
+                    <div className={`verdict verdict-${result.memo.verdict}`}>
+                      <strong>{verdictLabel(result.memo.verdict)}</strong>
+                      <span> — {result.memo.verdictSummary}</span>
+                    </div>
+
+                    <h3>Memo</h3>
+                    <ul className="memo">
+                      {result.memo.lines.map((line, i) => (
+                        <li key={i}>
+                          {line.text}
+                          <Cites citations={line.citations} />
+                        </li>
+                      ))}
+                    </ul>
+
+                    <h3>Risk flags</h3>
+                    <ul className="flags">
+                      {result.memo.flags.map((flag, i) => (
+                        <li key={i} className={`flag-${flag.level}`}>
+                          {flag.text}
+                          <Cites citations={flag.citations} />
+                        </li>
+                      ))}
+                    </ul>
+
+                    {result.largestAccounts.length > 0 && (
+                      <>
+                        <h3>
+                          Top holders{" "}
+                          <span className="muted">
+                            (top 10 own{" "}
+                            {top10Share !== null ? `${top10Share.toFixed(1)}%` : "n/a"}{" "}
+                            of supply)
+                          </span>
+                        </h3>
+                        <div className="table-wrap">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>#</th>
+                                <th>Wallet</th>
+                                <th>Balance</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {result.largestAccounts.slice(0, 10).map((a, i) => (
+                                <tr key={a.address}>
+                                  <td>{i + 1}</td>
+                                  <td>
+                                    <a
+                                      href={`https://solscan.io/account/${a.address}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      {shortAddr(a.address)}
+                                    </a>
+                                  </td>
+                                  <td>{Number(a.uiAmountString).toLocaleString("en-US")}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+
+                    {result.pools.length > 0 && (
+                      <>
+                        <h3>Top pools</h3>
+                        <div className="table-wrap">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Pool</th>
+                                <th>Reserve</th>
+                                <th>24h volume</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {result.pools.slice(0, 3).map((p) => (
+                                <tr key={p.attributes?.address ?? ""}>
+                                  <td>
+                                    {p.attributes?.address ? (
+                                      <a
+                                        href={`https://www.geckoterminal.com/solana/pools/${p.attributes.address}`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                      >
+                                        {p.attributes?.name ?? p.attributes.address.slice(0, 8)}
+                                      </a>
+                                    ) : (
+                                      p.attributes?.name ?? "—"
+                                    )}
+                                  </td>
+                                  <td>{fmtUsd(p.attributes?.reserve_in_usd)}</td>
+                                  <td>{fmtUsd(p.attributes?.volume_usd?.h24)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+
+                    {result.fingerprint && (
+                      <>
+                        <h3>Audit fingerprint</h3>
+                        <p className="fingerprint">
+                          <code title={result.fingerprint}>{result.fingerprint}</code>
+                        </p>
+                        <p className="muted">
+                          SHA-256 of the raw CoinGecko + Solana data behind this
+                          memo. Recompute it from the stored scan to prove no
+                          number was edited after the fetch.
+                        </p>
+                        <button
+                          type="button"
+                          className="verify-btn"
+                          disabled={verifying}
+                          onClick={() => verify(result.scanId)}
+                        >
+                          {verifying ? "Verifying…" : "Verify fingerprint"}
+                        </button>
+                        {verifyResult && (
+                          <p className={verifyResult.match ? "verify-ok" : "verify-bad"}>
+                            {verifyResult.match
+                              ? "✓ Fingerprint matches the stored raw data — this memo is verified."
+                              : "✗ Fingerprint MISMATCH — the stored data does not match this memo."}
+                          </p>
+                        )}
+                      </>
+                    )}
+
+                    <p className="disclaimer">
+                      Memo generated from stored CoinGecko and Solana RPC data.
+                      Not financial advice. Data: CoinGecko API, Solana RPC.
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="composer-wrap">
+          <form
+            className="composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!input.trim()) return;
+              const addr = input;
+              setInput("");
+              analyze(addr);
             }}
           >
-            {ex.label}
-          </button>
-        ))}
-      </div>
-
-      {error && <p className="error">{error}</p>}
-      {loading && (
-        <p className="loading">
-          Fetching CoinGecko market data and Solana onchain data…
-        </p>
-      )}
-
-      {result && t && (
-        <section className="report">
-          <h2>
-            {t.name ?? "Unknown token"} ({t.symbol ?? "?"})
-          </h2>
-          <p className="addr">
-            <a
-              href={`https://solscan.io/token/${result.tokenAddress}`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              {result.tokenAddress}
-            </a>{" "}
-            · Scan #{result.scanId} · raw data stored, memo verified against
-            stored data
-          </p>
-
-          <div className="stats">
-            <div className="stat">
-              <span>Price</span>
-              <strong>
-                {t.price_usd ? `$${Number(t.price_usd).toFixed(6)}` : "n/a"}
-              </strong>
-            </div>
-            <div className="stat">
-              <span>24h change</span>
-              <strong className={change24h !== null && change24h < 0 ? "neg" : "pos"}>
-                {change24h !== null
-                  ? `${change24h >= 0 ? "+" : ""}${change24h.toFixed(2)}%`
-                  : "n/a"}
-              </strong>
-            </div>
-            <div className="stat">
-              <span>Market cap</span>
-              <strong>{fmtUsd(t.market_cap_usd)}</strong>
-            </div>
-            <div className="stat">
-              <span>FDV</span>
-              <strong>{fmtUsd(t.fdv_usd)}</strong>
-            </div>
-            <div className="stat">
-              <span>Liquidity</span>
-              <strong>
-                {liquidityUsd !== null
-                  ? fmtUsdNum(liquidityUsd)
-                  : fmtUsd(t.total_reserve_in_usd)}
-              </strong>
-            </div>
-            <div className="stat">
-              <span>24h volume</span>
-              <strong>{fmtUsd(t.volume_usd?.h24)}</strong>
-            </div>
-          </div>
-
-          <div
-            className={`verdict verdict-${result.memo.verdict}`}
-          >
-            <strong>
-              {result.memo.verdict === "high-risk"
-                ? "High risk"
-                : result.memo.verdict === "caution"
-                  ? "Proceed with caution"
-                  : "No major red flags"}
-            </strong>
-            <span> — {result.memo.verdictSummary}</span>
-          </div>
-
-          <h3>Memo</h3>
-          <ul className="memo">
-            {result.memo.lines.map((line, i) => (
-              <li key={i}>
-                {line.text}
-                <Cites citations={line.citations} />
-              </li>
-            ))}
-          </ul>
-
-          <h3>Risk flags</h3>
-          <ul className="flags">
-            {result.memo.flags.map((flag, i) => (
-              <li key={i} className={`flag-${flag.level}`}>
-                {flag.text}
-                <Cites citations={flag.citations} />
-              </li>
-            ))}
-          </ul>
-
-          {result.largestAccounts.length > 0 && (
-            <>
-              <h3>
-                Top holders{" "}
-                <span className="muted">
-                  (top 10 own{" "}
-                  {top10Share !== null ? `${top10Share.toFixed(1)}%` : "n/a"}{" "}
-                  of supply)
-                </span>
-              </h3>
-              <table>
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Wallet</th>
-                    <th>Balance</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.largestAccounts.slice(0, 10).map((a, i) => (
-                    <tr key={a.address}>
-                      <td>{i + 1}</td>
-                      <td>
-                        <a
-                          href={`https://solscan.io/account/${a.address}`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          {a.address.slice(0, 6)}…{a.address.slice(-4)}
-                        </a>
-                      </td>
-                      <td>{Number(a.uiAmountString).toLocaleString("en-US")}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </>
-          )}
-
-          {result.pools.length > 0 && (
-            <>
-              <h3>Top pools</h3>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Pool</th>
-                    <th>Reserve</th>
-                    <th>24h volume</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.pools.slice(0, 3).map((p) => (
-                    <tr key={p.attributes?.address ?? ""}>
-                      <td>
-                        {p.attributes?.address ? (
-                          <a
-                            href={`https://www.geckoterminal.com/solana/pools/${p.attributes.address}`}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            {p.attributes?.name ?? p.attributes.address.slice(0, 8)}
-                          </a>
-                        ) : (
-                          p.attributes?.name ?? "—"
-                        )}
-                      </td>
-                      <td>{fmtUsd(p.attributes?.reserve_in_usd)}</td>
-                      <td>{fmtUsd(p.attributes?.volume_usd?.h24)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </>
-          )}
-
-          {result.fingerprint && (
-            <>
-              <h3>Audit fingerprint</h3>
-              <p className="fingerprint">
-                <code title={result.fingerprint}>{result.fingerprint}</code>
-              </p>
-              <p className="muted">
-                SHA-256 of the raw CoinGecko + Solana data behind this memo.
-                Recompute it from the stored scan to prove no number was
-                edited after the fetch.
-              </p>
+            <input
+              ref={inputRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Paste a Solana token address…"
+              spellCheck={false}
+              autoComplete="off"
+              aria-label="Solana token address"
+            />
+            {loading && !input.trim() ? (
               <button
                 type="button"
-                className="verify-btn"
-                disabled={verifying}
-                onClick={() => verify(result.scanId)}
+                className="send-btn"
+                aria-label="Stop"
+                onClick={stop}
               >
-                {verifying ? "Verifying…" : "Verify fingerprint"}
+                <StopIcon />
               </button>
-              {verifyResult && (
-                <p
-                  className={
-                    verifyResult.match ? "verify-ok" : "verify-bad"
-                  }
-                >
-                  {verifyResult.match
-                    ? "✓ Fingerprint matches the stored raw data — this memo is verified."
-                    : "✗ Fingerprint MISMATCH — the stored data does not match this memo."}
-                </p>
-              )}
-            </>
-          )}
-
-          <p className="disclaimer">
-            Memo generated from stored CoinGecko and Solana RPC data. Not
-            financial advice. Data: CoinGecko API, Solana RPC.
+            ) : (
+              <button
+                type="submit"
+                className="send-btn"
+                aria-label="Analyze token"
+                disabled={!input.trim()}
+              >
+                <SendIcon />
+              </button>
+            )}
+          </form>
+          <p className="composer-note">
+            SolTrack can make mistakes. Every figure links to its CoinGecko or
+            Solana source — check the citations before you trade.
           </p>
-        </section>
-      )}
-
-      <footer>
-        <p>
-          Built for the Long Tail hackathon (CoinGecko API × Superteam Earn).
-          Market data: CoinGecko API. Onchain data: Solana RPC.
-        </p>
-      </footer>
-    </main>
+        </div>
+      </div>
+    </div>
   );
 }

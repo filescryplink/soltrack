@@ -6,19 +6,105 @@ import {
   getTokenSupply,
   type LargestAccount,
 } from "@/lib/solana";
-import { getScan, initDb, saveScan, saveScanMemo } from "@/lib/store";
-import { composeMemo, crossCheckMemo } from "@/lib/memo";
+import {
+  getLatestScanForToken,
+  getScan,
+  initDb,
+  listRecentScans,
+  saveScan,
+  saveScanMemo,
+  type StoredScan,
+} from "@/lib/store";
+import { composeMemo, crossCheckMemo, type Memo } from "@/lib/memo";
 import { computeFingerprint, verifyFingerprint } from "@/lib/fingerprint";
 
 const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 /**
- * Verify a stored scan: recompute the audit fingerprint from the stored raw
- * JSON and compare it with the fingerprint saved at scan time. If they
- * match, the memo's numbers come from exactly the data shown.
+ * Repeat scans of the same token within this window return the stored scan
+ * instead of calling CoinGecko/Solana again. The response is explicitly
+ * labelled `source: "cache"` with the original scan time, so cached data is
+ * never presented as live. Pass { force: true } to bypass.
+ */
+const CACHE_TTL_MS = 120_000;
+
+/**
+ * In-flight dedupe: concurrent scans of the same token share one run
+ * (one set of external API calls) instead of stampeding the upstreams.
+ * Per warm serverless instance; the recent-scan cache covers the rest.
+ */
+const inFlight = new Map<
+  string,
+  Promise<{ status: number; body: Record<string, unknown> }>
+>();
+
+type ResultSource = "live" | "cache" | "history";
+
+/** Build the API result from a stored scan row + its memo. No external calls. */
+function resultFromStored(
+  stored: StoredScan,
+  memo: Memo,
+  source: ResultSource,
+): Record<string, unknown> {
+  const storedToken = JSON.parse(stored.coingecko_token_json ?? "{}");
+  const storedPools = JSON.parse(stored.coingecko_pools_json ?? "{}");
+  const storedSolana = JSON.parse(stored.solana_json ?? "{}");
+  const ageMs = Date.now() - Date.parse(stored.created_at);
+  return {
+    scanId: stored.id,
+    tokenAddress: stored.token_address,
+    createdAt: stored.created_at,
+    source,
+    cacheAgeSec:
+      source === "live" ? 0 : Math.max(0, Math.round(ageMs / 1000)),
+    token: storedToken.data?.attributes ?? null,
+    pools: storedPools.data ?? [],
+    largestAccounts: storedSolana.largestAccounts ?? [],
+    supply: storedSolana.supply ?? null,
+    mintAuthorities: storedSolana.mintAccount ?? null,
+    holderSource: storedSolana.holderSource ?? "none",
+    holderCount: storedSolana.holderCount ?? null,
+    // Computed values (sum of pool reserves; 24h change with pool
+    // fallback) — the UI must use these, not the raw token fields.
+    liquidityUsd: memo.liquidityUsd,
+    change24h: memo.change24h,
+    fingerprint: stored.fingerprint ?? null,
+    memo,
+  };
+}
+
+/**
+ * GET modes:
+ * - ?history=1[&limit=N]  — summary list for the history sidebar
+ *   (id, token, time, symbol/name, verdict; no raw JSON).
+ * - ?scanId=N&view=full   — full stored scan result (memo + stats) for
+ *   re-viewing history. No CoinGecko/Solana calls.
+ * - ?scanId=N             — verify a stored scan: recompute the audit
+ *   fingerprint from the stored raw JSON and compare it with the
+ *   fingerprint saved at scan time.
  */
 export async function GET(req: Request) {
   const url = new URL(req.url);
+  await initDb();
+
+  if (url.searchParams.get("history") !== null) {
+    const rawLimit = Number(url.searchParams.get("limit") ?? 50);
+    const limit = Number.isInteger(rawLimit)
+      ? Math.min(50, Math.max(1, rawLimit))
+      : 50;
+    const rows = await listRecentScans(limit);
+    return NextResponse.json({
+      scans: rows.map((r) => ({
+        id: r.id,
+        tokenAddress: r.token_address,
+        createdAt: r.created_at,
+        symbol: r.symbol,
+        name: r.name,
+        verdict: r.verdict,
+      })),
+    });
+  }
+
   const scanId = Number(url.searchParams.get("scanId"));
   if (!Number.isInteger(scanId) || scanId <= 0) {
     return NextResponse.json(
@@ -26,11 +112,22 @@ export async function GET(req: Request) {
       { status: 400 },
     );
   }
-  await initDb();
   const stored = await getScan(scanId);
   if (!stored) {
     return NextResponse.json({ error: "Scan not found." }, { status: 404 });
   }
+
+  if (url.searchParams.get("view") === "full") {
+    if (!stored.memo_json) {
+      return NextResponse.json(
+        { error: "Scan has no stored memo." },
+        { status: 404 },
+      );
+    }
+    const memo = JSON.parse(stored.memo_json) as Memo;
+    return NextResponse.json(resultFromStored(stored, memo, "history"));
+  }
+
   const match = verifyFingerprint(
     stored.coingecko_token_json,
     stored.coingecko_pools_json,
@@ -47,7 +144,7 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  let body: { address?: unknown } = {};
+  let body: { address?: unknown; force?: unknown } = {};
   try {
     body = await req.json();
   } catch {
@@ -60,8 +157,44 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
+  const force = body.force === true;
 
+  const existing = inFlight.get(address);
+  if (existing) {
+    const { status, body: resultBody } = await existing;
+    return NextResponse.json(resultBody, { status });
+  }
+  const run = runScan(address, force);
+  inFlight.set(address, run);
   try {
+    const { status, body: resultBody } = await run;
+    return NextResponse.json(resultBody, { status });
+  } finally {
+    inFlight.delete(address);
+  }
+}
+
+async function runScan(
+  address: string,
+  force: boolean,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    await initDb();
+
+    // Recent-scan cache: same token scanned moments ago → serve the stored
+    // memo, clearly labelled with its original timestamp.
+    if (!force) {
+      const latest = await getLatestScanForToken(address);
+      if (
+        latest?.memo_json &&
+        Date.now() - Date.parse(latest.created_at) < CACHE_TTL_MS
+      ) {
+        const memo = JSON.parse(latest.memo_json) as Memo;
+        return { status: 200, body: resultFromStored(latest, memo, "cache") };
+      }
+    }
+
+    // All independent upstream calls in parallel (4 CoinGecko + 3 Solana RPC).
     const [token, pools, largest, supply, mint, topHolders, tokenInfo] =
       await Promise.allSettled([
         getToken(address),
@@ -76,13 +209,13 @@ export async function POST(req: Request) {
     if (token.status === "rejected") {
       const status = (token.reason as { status?: number } | null)?.status;
       if (status === 404) {
-        return NextResponse.json(
-          {
+        return {
+          status: 404,
+          body: {
             error:
               "Token not found on CoinGecko. Check the address and try again.",
           },
-          { status: 404 },
-        );
+        };
       }
       throw token.reason;
     }
@@ -92,8 +225,8 @@ export async function POST(req: Request) {
       supply.status === "fulfilled" ? supply.value.value : null;
     const mintData = mint.status === "fulfilled" ? mint.value : null;
 
-    // FIX 1: holder source priority — Solana RPC first; CoinGecko
-    // top_holders when RPC is rate-limited/empty (public RPC disables
+    // Holder source priority — Solana RPC first; CoinGecko top_holders when
+    // RPC is rate-limited/empty (public RPC disables
     // getTokenLargestAccounts); empty when neither source has data.
     const rpcAccounts =
       largest.status === "fulfilled" ? largest.value.value : [];
@@ -153,7 +286,6 @@ export async function POST(req: Request) {
     });
 
     // 2. Store the raw API responses FIRST (with the fingerprint).
-    await initDb();
     const scanId = await saveScan({
       tokenAddress: address,
       coingeckoTokenJson: JSON.stringify(token.value),
@@ -172,8 +304,7 @@ export async function POST(req: Request) {
     const storedSupply = storedSolana.supply ?? null;
     const storedMint = storedSolana.mintAccount ?? null;
     const storedFingerprint = stored.fingerprint ?? null;
-    const storedHolderSource =
-      storedSolana.holderSource ?? "none";
+    const storedHolderSource = storedSolana.holderSource ?? "none";
     const storedHolderCount = storedSolana.holderCount ?? null;
 
     const memo = composeMemo({
@@ -201,35 +332,19 @@ export async function POST(req: Request) {
       storedHolderCount,
     );
     if (!ok) {
-      return NextResponse.json(
-        {
+      return {
+        status: 500,
+        body: {
           error:
             "Verification failed: memo numbers did not match the stored source data. Scan aborted.",
         },
-        { status: 500 },
-      );
+      };
     }
     await saveScanMemo(scanId, JSON.stringify(memo));
 
-    return NextResponse.json({
-      scanId,
-      tokenAddress: address,
-      token: storedToken.data?.attributes ?? null,
-      pools: storedPools.data ?? [],
-      largestAccounts: storedAccounts,
-      supply: storedSupply,
-      mintAuthorities: storedMint,
-      holderSource: storedHolderSource,
-      holderCount: storedHolderCount,
-      // FIX 3/4: computed values (sum of pool reserves; 24h change with
-      // pool fallback) — the UI must use these, not the raw token fields.
-      liquidityUsd: memo.liquidityUsd,
-      change24h: memo.change24h,
-      fingerprint: storedFingerprint,
-      memo,
-    });
+    return { status: 200, body: resultFromStored(stored, memo, "live") };
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Scan failed";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return { status: 500, body: { error: msg } };
   }
 }

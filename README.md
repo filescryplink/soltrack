@@ -38,6 +38,27 @@ to the source page it came from** — nothing is invented.
    fingerprint is shown with a **Verify** button that recomputes it from the
    stored scan (`GET /api/diligence?scanId=N`).
 
+## Interface and request efficiency
+
+The UI is a ChatGPT-style conversation: a collapsible left sidebar (hamburger
+toggle) lists previous scans with their verdict, the main pane shows the pasted
+token address as a user message and the memo as the reply, and the composer
+sits at the bottom. Clicking a history entry re-opens that scan from stored
+data (`GET /api/diligence?scanId=N&view=full`) with **zero** CoinGecko/Solana
+calls; the history list itself (`GET /api/diligence?history=1`) returns only
+summary fields extracted in SQL, never the raw JSON.
+
+Repeat scans are cheap and honest about it:
+
+- The same token scanned again within 2 minutes returns the stored scan,
+  labelled with its original timestamp ("Cached result — data is as of that
+  scan, not live"), with a **Rescan live** button to force a fresh fetch.
+- Concurrent scans of the same token share one upstream run (in-flight
+  dedupe), and the client runs one request at a time, cancelling the
+  previous one when a new scan is sent. There is no polling.
+- All seven upstream calls (4 CoinGecko + 3 Solana RPC) run in parallel,
+  and database initialisation is memoised per warm serverless instance.
+
 ## Run locally
 
 ```bash
