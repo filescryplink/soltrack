@@ -233,10 +233,16 @@ export default function Home() {
   const [modalPassword, setModalPassword] = useState("");
   const [modalConfirm, setModalConfirm] = useState("");
   const [modalError, setModalError] = useState<string | null>(null);
-  // Reopen a private scan by ID + password (sidebar form).
-  const [reopenId, setReopenId] = useState("");
-  const [reopenPassword, setReopenPassword] = useState("");
-  const [reopenError, setReopenError] = useState<string | null>(null);
+  // Private history: entering the password lists the private scans made
+  // with it (no scan ID needed). Null list = locked.
+  const [privateHistoryPassword, setPrivateHistoryPassword] = useState("");
+  const [privateHistory, setPrivateHistory] = useState<HistoryItem[] | null>(
+    null,
+  );
+  const [privateHistoryError, setPrivateHistoryError] = useState<
+    string | null
+  >(null);
+  const [unlockedPassword, setUnlockedPassword] = useState("");
   // Password for the private scan currently on screen (for Verify).
   const [activePassword, setActivePassword] = useState("");
   const [threadAddress, setThreadAddress] = useState<string | null>(null);
@@ -327,8 +333,25 @@ export default function Home() {
       setResult(r);
       setActiveScanId(r.scanId);
       setActivePassword(r.isPrivate ? privatePassword : "");
-      // Private scans never enter the (public) history sidebar.
-      if (!r.isPrivate) rememberInHistory(r);
+      // Private scans never enter the (public) history sidebar. If the
+      // private history is unlocked with the same password, show it there.
+      if (!r.isPrivate) {
+        rememberInHistory(r);
+      } else if (privateHistory !== null && unlockedPassword === privatePassword) {
+        const item: HistoryItem = {
+          id: r.scanId,
+          tokenAddress: r.tokenAddress,
+          createdAt: r.createdAt,
+          symbol: r.token?.symbol ?? null,
+          name: r.token?.name ?? null,
+          verdict: r.memo.verdict,
+        };
+        setPrivateHistory((prev) =>
+          prev
+            ? [item, ...prev.filter((h) => h.id !== item.id)].slice(0, 50)
+            : prev,
+        );
+      }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       setError(e instanceof Error ? e.message : "Scan failed");
@@ -400,47 +423,59 @@ export default function Home() {
     inputRef.current?.focus();
   }
 
-  async function openPrivateScan() {
-    const id = Number(reopenId.trim());
-    if (!Number.isInteger(id) || id <= 0) {
-      setReopenError("Enter the scan ID number.");
+  async function unlockPrivateHistory() {
+    if (!privateHistoryPassword) {
+      setPrivateHistoryError("Enter your private-scan password.");
       return;
     }
-    if (!reopenPassword) {
-      setReopenError("Enter the scan password.");
-      return;
+    setPrivateHistoryError(null);
+    try {
+      const res = await fetch("/api/diligence/private-history", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: privateHistoryPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Could not load history");
+      setPrivateHistory(data.scans as HistoryItem[]);
+      setUnlockedPassword(privateHistoryPassword);
+      setPrivateHistoryPassword("");
+    } catch (e) {
+      setPrivateHistoryError(
+        e instanceof Error ? e.message : "Could not load history",
+      );
     }
+  }
+
+  function lockPrivateHistory() {
+    setPrivateHistory(null);
+    setUnlockedPassword("");
+    setPrivateHistoryError(null);
+  }
+
+  async function openPrivateHistoryItem(item: HistoryItem) {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    setThreadAddress(item.tokenAddress);
+    setActiveScanId(item.id);
     setLoading(true);
     setError(null);
     setResult(null);
     setVerifyResult(null);
-    setReopenError(null);
     closeSidebarOnMobile();
     try {
-      const res = await fetch(`/api/diligence?scanId=${id}&view=full`, {
-        headers: { "x-scan-password": reopenPassword },
+      const res = await fetch(`/api/diligence?scanId=${item.id}&view=full`, {
+        headers: { "x-scan-password": unlockedPassword },
         signal: controller.signal,
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(
-          data.code === "password_required"
-            ? "Wrong password for that scan."
-            : (data.error ?? "Could not load scan"),
-        );
-      }
-      const r = data as ScanResult;
-      setThreadAddress(r.tokenAddress);
-      setResult(r);
-      setActiveScanId(r.scanId);
-      setActivePassword(reopenPassword);
-      setReopenPassword("");
+      if (!res.ok) throw new Error(data.error ?? "Could not load scan");
+      setResult(data as ScanResult);
+      setActivePassword(unlockedPassword);
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
-      setReopenError(e instanceof Error ? e.message : "Could not load scan");
+      setError(e instanceof Error ? e.message : "Could not load scan");
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
@@ -564,37 +599,78 @@ export default function Home() {
         </nav>
 
         <div className="sidebar-footer">
-          <form
-            className="reopen-private"
-            onSubmit={(e) => {
-              e.preventDefault();
-              openPrivateScan();
-            }}
-          >
+          <div className="reopen-private">
             <p className="reopen-label">
-              <LockIcon /> Open private scan
+              <LockIcon /> Private history
             </p>
-            <input
-              value={reopenId}
-              onChange={(e) => setReopenId(e.target.value)}
-              placeholder="Scan ID"
-              inputMode="numeric"
-              autoComplete="off"
-              aria-label="Private scan ID"
-            />
-            <input
-              type="password"
-              value={reopenPassword}
-              onChange={(e) => setReopenPassword(e.target.value)}
-              placeholder="Password"
-              autoComplete="off"
-              aria-label="Private scan password"
-            />
-            <button type="submit" className="reopen-btn">
-              Open
-            </button>
-            {reopenError && <p className="reopen-error">{reopenError}</p>}
-          </form>
+            {privateHistory === null ? (
+              <form
+                className="reopen-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  unlockPrivateHistory();
+                }}
+              >
+                <input
+                  type="password"
+                  value={privateHistoryPassword}
+                  onChange={(e) => setPrivateHistoryPassword(e.target.value)}
+                  placeholder="Password"
+                  autoComplete="off"
+                  aria-label="Private history password"
+                />
+                <button type="submit" className="reopen-btn">
+                  View private history
+                </button>
+                {privateHistoryError && (
+                  <p className="reopen-error">{privateHistoryError}</p>
+                )}
+              </form>
+            ) : (
+              <>
+                {privateHistory.length === 0 && (
+                  <p className="history-empty">
+                    No private scans with this password yet.
+                  </p>
+                )}
+                {privateHistory.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`history-item ${item.id === activeScanId ? "active" : ""}`}
+                    onClick={() => openPrivateHistoryItem(item)}
+                    title={`${item.name ?? ""} ${item.tokenAddress}`}
+                  >
+                    <span className="history-main">
+                      <span className="history-title">
+                        {item.symbol ?? item.name ?? shortAddr(item.tokenAddress)}
+                        {item.name &&
+                        item.symbol &&
+                        item.name.toLowerCase() !== item.symbol.toLowerCase() ? (
+                          <span className="history-name"> · {item.name}</span>
+                        ) : null}
+                      </span>
+                      <span className="history-sub">
+                        {shortAddr(item.tokenAddress)} · {fmtDateTime(item.createdAt)}
+                      </span>
+                    </span>
+                    <span
+                      className={`verdict-dot dot-${item.verdict ?? "none"}`}
+                      title={verdictLabel(item.verdict)}
+                      aria-label={verdictLabel(item.verdict)}
+                    />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="reopen-btn"
+                  onClick={lockPrivateHistory}
+                >
+                  Lock private history
+                </button>
+              </>
+            )}
+          </div>
           <p>
             Long Tail hackathon · AI Agents track.
             <br />
@@ -688,9 +764,9 @@ export default function Home() {
                     {result.isPrivate && (
                       <div className="cache-banner">
                         <span>
-                          Private scan #{result.scanId} — not shown in the
-                          public history. Save the scan ID and your password
-                          to reopen it later.
+                          Private scan — not shown in the public history.
+                          Enter your password under Private history in the
+                          sidebar to see it again.
                         </span>
                       </div>
                     )}
@@ -991,9 +1067,9 @@ export default function Home() {
             <p className="modal-notice">
               This scan will <strong>not</strong> appear in the public
               history. It is stored encrypted and protected by a password
-              you choose. To view or verify it later you will need its scan
-              ID and this password. If you forget the password, the scan
-              cannot be recovered.
+              you choose. Later, entering that password under Private
+              history shows all your private scans made with it. If you
+              forget the password, they cannot be recovered.
             </p>
             <label className="modal-field">
               <span>Password</span>

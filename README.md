@@ -65,14 +65,16 @@ toggle in the composer: a popup explains the terms and asks for a password
 (API: `POST /api/diligence` with
 `{"address": "...", "private": true, "password": "..."}`). A private scan
 is still stored — payloads encrypted at rest when `DATA_ENCRYPTION_KEY` is
-set, and only a scrypt hash of the password is kept — but it never appears
-in the public history list and never serves as the recent-scan cache for
-other visitors. Private scans always run live. To view or verify one later,
-open it from the sidebar's **Open private scan** form with its scan ID and
-password (API: `GET /api/diligence?scanId=N[&view=full]` with an
-`x-scan-password` header; wrong or missing password returns `401`). There
-is no password recovery — a forgotten password means the scan cannot be
-opened again.
+set, and only scrypt derivations of the password are kept — but it never
+appears in the public history list and never serves as the recent-scan
+cache for other visitors. Private scans always run live. To see them
+again, enter the password under **Private history** in the sidebar: it
+lists every private scan made with that password, no scan ID needed (API:
+`POST /api/diligence/private-history` with `{"password": "..."}`). Opening
+or verifying a scan from that list still passes the password check
+(`GET /api/diligence?scanId=N[&view=full]` with an `x-scan-password`
+header; wrong or missing password returns `401`). There is no password
+recovery — a forgotten password means those scans cannot be opened again.
 
 ## Run locally
 

@@ -17,7 +17,7 @@ import {
 } from "@/lib/store";
 import { composeMemo, crossCheckMemo, type Memo } from "@/lib/memo";
 import { computeFingerprint, verifyFingerprint } from "@/lib/fingerprint";
-import { hashPassword, verifyPassword } from "@/lib/password";
+import { hashPassword, passwordTag, verifyPassword } from "@/lib/password";
 
 const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -205,6 +205,7 @@ export async function POST(req: Request) {
     );
   }
   const passwordHash = isPrivate ? hashPassword(password) : null;
+  const tag = isPrivate ? passwordTag(password) : null;
 
   // Dedupe key includes privacy: a private request must not join a public
   // run (its scan would land in the public history), and vice versa.
@@ -214,7 +215,7 @@ export async function POST(req: Request) {
     const { status, body: resultBody } = await existing;
     return NextResponse.json(resultBody, { status });
   }
-  const run = runScan(address, force, isPrivate, passwordHash);
+  const run = runScan(address, force, isPrivate, passwordHash, tag);
   inFlight.set(dedupeKey, run);
   try {
     const { status, body: resultBody } = await run;
@@ -229,6 +230,7 @@ async function runScan(
   force: boolean,
   isPrivate: boolean,
   passwordHash: string | null,
+  tag: string | null,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   try {
     await initDb();
@@ -351,6 +353,7 @@ async function runScan(
       name: token.value.data?.attributes?.name ?? null,
       isPrivate,
       passwordHash,
+      passwordTag: tag,
     });
 
     // 3. Read the stored row back and compose the memo from stored data only.

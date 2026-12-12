@@ -72,7 +72,8 @@ async function doInitDb(): Promise<void> {
     name TEXT,
     verdict TEXT,
     is_private INTEGER NOT NULL DEFAULT 0,
-    password_hash TEXT
+    password_hash TEXT,
+    password_tag TEXT
   )`);
   // Migrations for databases created before these columns existed.
   const cols = await db.execute(`PRAGMA table_info(scans)`);
@@ -91,6 +92,9 @@ async function doInitDb(): Promise<void> {
   }
   if (!existing.has("password_hash")) {
     await db.execute(`ALTER TABLE scans ADD COLUMN password_hash TEXT`);
+  }
+  if (!existing.has("password_tag")) {
+    await db.execute(`ALTER TABLE scans ADD COLUMN password_tag TEXT`);
   }
   // History sidebar + recent-scan cache lookups.
   await db.execute(
@@ -128,11 +132,13 @@ export async function saveScan(input: {
   isPrivate?: boolean;
   /** scrypt hash of the private-scan password (never the password). */
   passwordHash?: string | null;
+  /** Lookup tag grouping private scans by password (see lib/password.ts). */
+  passwordTag?: string | null;
 }): Promise<number> {
   const db = getDb();
   const res = await db.execute({
-    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name, is_private, password_hash)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name, is_private, password_hash, password_tag)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.tokenAddress,
       new Date().toISOString(),
@@ -144,6 +150,7 @@ export async function saveScan(input: {
       input.name,
       input.isPrivate ? 1 : 0,
       input.passwordHash ?? null,
+      input.passwordTag ?? null,
     ],
   });
   return Number(res.lastInsertRowid);
@@ -246,4 +253,26 @@ export async function getLatestScanForToken(
   });
   const row = res.rows[0];
   return row ? decryptRow(row as unknown as StoredScan) : null;
+}
+
+/**
+ * Private history for one password: summary list of the private scans
+ * whose lookup tag matches (see lib/password.ts). Entering the password
+ * is enough — no scan ID needed. Summary columns only, like the public
+ * history; opening a scan still requires the password check.
+ */
+export async function listPrivateScansByTag(
+  tag: string,
+  limit = 50,
+): Promise<ScanSummary[]> {
+  const db = getDb();
+  const res = await db.execute({
+    sql: `SELECT id, token_address, created_at, symbol, name, verdict
+          FROM scans
+          WHERE memo_json IS NOT NULL AND is_private = 1 AND password_tag = ?
+          ORDER BY id DESC
+          LIMIT ?`,
+    args: [tag, limit],
+  });
+  return res.rows as unknown as ScanSummary[];
 }

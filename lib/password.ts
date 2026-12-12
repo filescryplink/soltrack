@@ -32,3 +32,16 @@ export function verifyPassword(
   const actual = scryptSync(password, salt, KEY_BYTES);
   return timingSafeEqual(actual, expected);
 }
+
+// Fixed application salt for the private-history lookup tag. All private
+// scans made with the same password share one tag, so entering the
+// password lists exactly those scans (no scan ID needed). The tag is a
+// scrypt derivation, so guessing the password from a leaked tag still
+// costs one scrypt run per guess; the per-scan salted hash above remains
+// the check for viewing/verifying an individual scan.
+const TAG_SALT = "soltrack-private-history-v1";
+
+/** Lookup tag grouping private scans by password: scrypt hex. */
+export function passwordTag(password: string): string {
+  return scryptSync(password, TAG_SALT, KEY_BYTES).toString("hex");
+}
