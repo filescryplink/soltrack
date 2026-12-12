@@ -18,6 +18,37 @@ interface RiskFlag {
   citations: Citation[];
 }
 
+interface DeepCheck {
+  developerAddress: string | null;
+  developerHoldingPct: number | null;
+  isHoneypot: boolean | null;
+  gtScore: number | null;
+  tradeFlow: {
+    trades: number;
+    uniqueWallets: number;
+    buyCount: number;
+    sellCount: number;
+    buyVolumeUsd: number;
+    sellVolumeUsd: number;
+    whaleThresholdUsd: number;
+    whaleNetUsd: number;
+    anomalousCount: number;
+    anomalousVolumeSharePct: number | null;
+    largestBuyUsd: number | null;
+    largestSellUsd: number | null;
+  } | null;
+  holderTrend: {
+    days: number;
+    fromCount: number;
+    toCount: number;
+    changePct: number | null;
+  } | null;
+  token2022: {
+    isToken2022: boolean;
+    extensions: { type: number; name: string; transferFeeBps?: number }[];
+  } | null;
+}
+
 interface Memo {
   verdict: "high-risk" | "caution" | "no-major-red-flags";
   verdictSummary: string;
@@ -26,6 +57,7 @@ interface Memo {
   fingerprint: string | null;
   giniTop20: number | null;
   top20Share: number | null;
+  deep?: DeepCheck | null;
 }
 
 interface MintAuthorities {
@@ -1007,6 +1039,109 @@ export default function Home() {
                         </li>
                       ))}
                     </ul>
+
+                    {result.memo.deep && (
+                      <>
+                        <h3>Deep check</h3>
+                        <div className="stats">
+                          <div className="stat">
+                            <span>Developer holding</span>
+                            <strong>
+                              {result.memo.deep.developerHoldingPct !== null
+                                ? `${result.memo.deep.developerHoldingPct.toFixed(2)}%`
+                                : "n/a"}
+                            </strong>
+                          </div>
+                          <div className="stat">
+                            <span>Honeypot</span>
+                            <strong>
+                              {result.memo.deep.isHoneypot === null
+                                ? "n/a"
+                                : result.memo.deep.isHoneypot
+                                  ? "Flagged"
+                                  : "Not flagged"}
+                            </strong>
+                          </div>
+                          <div className="stat">
+                            <span>GT Score</span>
+                            <strong>
+                              {result.memo.deep.gtScore !== null
+                                ? `${result.memo.deep.gtScore.toFixed(1)}/100`
+                                : "n/a"}
+                            </strong>
+                          </div>
+                          {result.memo.deep.tradeFlow && (
+                            <>
+                              <div className="stat">
+                                <span>
+                                  Buy / sell volume (last{" "}
+                                  {result.memo.deep.tradeFlow.trades} trades)
+                                </span>
+                                <strong>
+                                  {fmtUsd(
+                                    String(result.memo.deep.tradeFlow.buyVolumeUsd),
+                                  )}{" "}
+                                  /{" "}
+                                  {fmtUsd(
+                                    String(result.memo.deep.tradeFlow.sellVolumeUsd),
+                                  )}
+                                </strong>
+                              </div>
+                              <div className="stat">
+                                <span>Whale net flow</span>
+                                <strong>
+                                  {result.memo.deep.tradeFlow.whaleNetUsd >= 0
+                                    ? "+"
+                                    : "−"}
+                                  {fmtUsd(
+                                    String(
+                                      Math.abs(
+                                        result.memo.deep.tradeFlow.whaleNetUsd,
+                                      ),
+                                    ),
+                                  )}
+                                </strong>
+                              </div>
+                              <div className="stat">
+                                <span>Anomalous volume</span>
+                                <strong>
+                                  {result.memo.deep.tradeFlow
+                                    .anomalousVolumeSharePct !== null
+                                    ? `${result.memo.deep.tradeFlow.anomalousVolumeSharePct.toFixed(1)}%`
+                                    : "n/a"}
+                                </strong>
+                              </div>
+                            </>
+                          )}
+                          {result.memo.deep.holderTrend && (
+                            <div className="stat">
+                              <span>
+                                Holders ({result.memo.deep.holderTrend.days}{" "}
+                                snapshots)
+                              </span>
+                              <strong>
+                                {result.memo.deep.holderTrend.changePct !== null
+                                  ? `${result.memo.deep.holderTrend.changePct >= 0 ? "+" : ""}${result.memo.deep.holderTrend.changePct.toFixed(2)}%`
+                                  : "n/a"}
+                              </strong>
+                            </div>
+                          )}
+                          {result.memo.deep.token2022 && (
+                            <div className="stat">
+                              <span>Token standard</span>
+                              <strong>
+                                {result.memo.deep.token2022.isToken2022
+                                  ? result.memo.deep.token2022.extensions.length >
+                                    0
+                                    ? `Token-2022 (${result.memo.deep.token2022.extensions.map((e) => e.name).join(", ")})`
+                                    : "Token-2022"
+                                  : "Classic SPL"}
+                              </strong>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
 
                     {result.largestAccounts.length > 0 && (
                       <>

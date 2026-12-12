@@ -127,6 +127,19 @@ export function base58Encode(source: Uint8Array): string {
   return str;
 }
 
+export interface Token2022Extension {
+  /** Extension type id from the TLV entry. */
+  type: number;
+  /** Human-readable extension name. */
+  name: string;
+  /** Transfer fee in basis points (TransferFeeConfig only). */
+  transferFeeBps?: number;
+  /** Permanent delegate wallet (PermanentDelegate only). */
+  delegate?: string;
+  /** Transfer hook program id (TransferHook only). */
+  hookProgramId?: string;
+}
+
 export interface MintAuthorities {
   /** True when the mint account data was actually read. */
   available: boolean;
@@ -136,6 +149,80 @@ export interface MintAuthorities {
   freezeAuthority: string | null;
   slot: number | null;
   rawBase64: string | null;
+  /** Program that owns the mint account (classic SPL Token or Token-2022). */
+  ownerProgram?: string | null;
+  /** True when the mint is a Token-2022 mint. */
+  isToken2022?: boolean;
+  /** Parsed Token-2022 mint extensions (empty for classic SPL mints). */
+  extensions?: Token2022Extension[];
+}
+
+export const TOKEN_2022_PROGRAM =
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+const EXTENSION_NAMES: Record<number, string> = {
+  1: "TransferFeeConfig",
+  3: "MintCloseAuthority",
+  4: "ConfidentialTransferMint",
+  6: "DefaultAccountState",
+  7: "ImmutableOwner",
+  8: "MemoTransfer",
+  9: "NonTransferable",
+  10: "InterestBearingConfig",
+  11: "CpiGuard",
+  12: "PermanentDelegate",
+  14: "TransferHook",
+  15: "ConfidentialTransferFeeConfig",
+  18: "MetadataPointer",
+  19: "TokenMetadata",
+  20: "GroupPointer",
+  21: "TokenGroup",
+  22: "GroupMemberPointer",
+  23: "TokenGroupMember",
+};
+
+/**
+ * Parse Token-2022 mint extensions from raw mint account bytes. Layout:
+ * 82-byte base mint, padded to 165 bytes, account-type byte at 165
+ * (1 = Mint), then TLV entries from 166: type u16 LE, length u16 LE,
+ * value. Defensive: stops at the first malformed entry and returns what
+ * parsed cleanly.
+ */
+export function parseToken2022Extensions(
+  bytes: Buffer,
+): Token2022Extension[] {
+  const out: Token2022Extension[] = [];
+  if (bytes.length <= 166) return out;
+  let offset = 166;
+  while (offset + 4 <= bytes.length) {
+    const type = bytes.readUInt16LE(offset);
+    const length = bytes.readUInt16LE(offset + 2);
+    const start = offset + 4;
+    if (type === 0 || start + length > bytes.length) break;
+    const value = bytes.subarray(start, start + length);
+    const ext: Token2022Extension = {
+      type,
+      name: EXTENSION_NAMES[type] ?? `Extension${type}`,
+    };
+    try {
+      if (type === 1 && value.length >= 108) {
+        // TransferFeeConfig: authority 32 + withdraw authority 32 +
+        // withheld u64 + older fee (epoch u64, max fee u64, bps u16) +
+        // newer fee (epoch u64, max fee u64, bps u16 @106).
+        ext.transferFeeBps = value.readUInt16LE(106);
+      } else if (type === 12 && value.length >= 32) {
+        ext.delegate = base58Encode(value.subarray(0, 32));
+      } else if (type === 14 && value.length >= 64) {
+        // TransferHook: authority 32 + program id 32.
+        ext.hookProgramId = base58Encode(value.subarray(32, 64));
+      }
+    } catch {
+      // Keep the extension name even if its value did not parse.
+    }
+    out.push(ext);
+    offset = start + length;
+  }
+  return out;
 }
 
 /**
@@ -155,10 +242,11 @@ export async function getMintAuthorities(
     { encoding: "base64" },
   ])) as {
     context?: { slot?: number };
-    value: { data?: [string, string] } | null;
+    value: { data?: [string, string]; owner?: string } | null;
   };
   const slot = res.context?.slot ?? null;
   const data = res.value?.data?.[0] ?? null;
+  const ownerProgram = res.value?.owner ?? null;
   if (!data) {
     return {
       available: false,
@@ -166,6 +254,9 @@ export async function getMintAuthorities(
       freezeAuthority: null,
       slot,
       rawBase64: null,
+      ownerProgram,
+      isToken2022: ownerProgram === TOKEN_2022_PROGRAM,
+      extensions: [],
     };
   }
   const bytes = Buffer.from(data, "base64");
@@ -174,6 +265,7 @@ export async function getMintAuthorities(
   }
   const mintOpt = bytes.readUInt32LE(0);
   const freezeOpt = bytes.readUInt32LE(46);
+  const isToken2022 = ownerProgram === TOKEN_2022_PROGRAM;
   return {
     available: true,
     mintAuthority:
@@ -182,5 +274,8 @@ export async function getMintAuthorities(
       freezeOpt === 1 ? base58Encode(bytes.subarray(50, 82)) : null,
     slot,
     rawBase64: data,
+    ownerProgram,
+    isToken2022,
+    extensions: isToken2022 ? parseToken2022Extensions(bytes) : [],
   };
 }

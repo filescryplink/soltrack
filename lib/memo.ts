@@ -6,11 +6,19 @@
 // is ever invented. A cross-check step re-reads the stored JSON and verifies
 // each number before the memo is returned; a mismatch aborts the scan.
 import type {
+  CgHoldersChartResponse,
   CgPool,
   CgPoolsResponse,
+  CgTokenInfoAttributes,
   CgTokenResponse,
+  CgTradesResponse,
 } from "./coingecko";
-import type { LargestAccount, MintAuthorities, TokenSupply } from "./solana";
+import type {
+  LargestAccount,
+  MintAuthorities,
+  Token2022Extension,
+  TokenSupply,
+} from "./solana";
 
 export interface Citation {
   label: string;
@@ -53,6 +61,68 @@ export interface Memo {
   liquidityUsd: number | null;
   /** 24h price change in percent (token level, else max-reserve pool). */
   change24h: number | null;
+  /** Deep-check section (null on scans made before it existed). */
+  deep: DeepCheck | null;
+}
+
+export interface TradeFlow {
+  /** Number of recent trades analysed (largest pool, newest first). */
+  trades: number;
+  uniqueWallets: number;
+  buyCount: number;
+  sellCount: number;
+  buyVolumeUsd: number;
+  sellVolumeUsd: number;
+  /** A trade at or above this USD size counts as a whale trade. */
+  whaleThresholdUsd: number;
+  whaleBuyUsd: number;
+  whaleSellUsd: number;
+  /** Whale buys minus whale sells (negative = whales net selling). */
+  whaleNetUsd: number;
+  /** Trades GeckoTerminal flagged anomalous (wash/bot-like). */
+  anomalousCount: number;
+  /** Share of analysed volume flagged anomalous, in percent. */
+  anomalousVolumeSharePct: number | null;
+  largestBuyUsd: number | null;
+  largestSellUsd: number | null;
+  /** ISO timestamps bounding the analysed trade window. */
+  windowStart: string | null;
+  windowEnd: string | null;
+}
+
+export interface DeepCheck {
+  developerAddress: string | null;
+  developerHoldingPct: number | null;
+  isHoneypot: boolean | null;
+  gtScore: number | null;
+  gtScoreDetails: {
+    pool?: number;
+    transaction?: number;
+    creation?: number;
+    info?: number;
+    holders?: number;
+  } | null;
+  websites: string[];
+  twitterHandle: string | null;
+  telegramHandle: string | null;
+  discordUrl: string | null;
+  tradeFlow: TradeFlow | null;
+  holderTrend: {
+    days: number;
+    fromCount: number;
+    toCount: number;
+    changePct: number | null;
+  } | null;
+  token2022: {
+    isToken2022: boolean;
+    extensions: Token2022Extension[];
+  } | null;
+}
+
+export interface DeepCheckInput {
+  tokenInfo: CgTokenInfoAttributes | null;
+  trades: CgTradesResponse | null;
+  holdersChart: CgHoldersChartResponse | null;
 }
 
 export interface MemoInput {
@@ -66,6 +136,8 @@ export interface MemoInput {
   scanId: number | null;
   holderSource?: "solana-rpc" | "coingecko" | "none";
   holderCount?: number | null;
+  /** Raw deep-check payloads (token info, pool trades, holders chart). */
+  deep?: DeepCheckInput | null;
 }
 
 /**
@@ -149,6 +221,139 @@ function fmtPct(n: number | null): string {
   return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
 }
 
+/**
+ * Deep check, computed deterministically from the stored raw payloads:
+ * developer wallet + honeypot flag + GT Score (CoinGecko token info),
+ * trade flow over the largest pool's recent trades (buy/sell split,
+ * whale net flow, anomalous/wash-like share), 30-day holder trend, and
+ * Token-2022 extensions parsed from the mint account bytes.
+ */
+export function computeDeepCheck(
+  deep: DeepCheckInput | null | undefined,
+  mintAuthorities: MintAuthorities | null,
+  topPoolReserve: number | null,
+): DeepCheck | null {
+  if (!deep && !mintAuthorities?.available) return null;
+  const info = deep?.tokenInfo ?? null;
+
+  let tradeFlow: TradeFlow | null = null;
+  const tradeRows = (deep?.trades?.data ?? [])
+    .map((t) => t.attributes)
+    .filter((a) => a && (a.kind === "buy" || a.kind === "sell"));
+  if (tradeRows.length > 0) {
+    const whaleThresholdUsd =
+      topPoolReserve !== null
+        ? Math.min(2500, Math.max(100, topPoolReserve * 0.01))
+        : 2500;
+    let buyCount = 0;
+    let sellCount = 0;
+    let buyVolumeUsd = 0;
+    let sellVolumeUsd = 0;
+    let whaleBuyUsd = 0;
+    let whaleSellUsd = 0;
+    let anomalousCount = 0;
+    let anomalousVolumeUsd = 0;
+    let largestBuyUsd: number | null = null;
+    let largestSellUsd: number | null = null;
+    const wallets = new Set<string>();
+    let windowStart: string | null = null;
+    let windowEnd: string | null = null;
+    for (const a of tradeRows) {
+      const vol = num(a?.volume_in_usd) ?? 0;
+      if (a?.tx_from_address) wallets.add(a.tx_from_address);
+      if (a?.block_timestamp) {
+        if (!windowStart || a.block_timestamp < windowStart)
+          windowStart = a.block_timestamp;
+        if (!windowEnd || a.block_timestamp > windowEnd)
+          windowEnd = a.block_timestamp;
+      }
+      if (a?.is_anomalous) {
+        anomalousCount++;
+        anomalousVolumeUsd += vol;
+      }
+      if (a?.kind === "buy") {
+        buyCount++;
+        buyVolumeUsd += vol;
+        if (vol >= whaleThresholdUsd) whaleBuyUsd += vol;
+        if (largestBuyUsd === null || vol > largestBuyUsd) largestBuyUsd = vol;
+      } else {
+        sellCount++;
+        sellVolumeUsd += vol;
+        if (vol >= whaleThresholdUsd) whaleSellUsd += vol;
+        if (largestSellUsd === null || vol > largestSellUsd)
+          largestSellUsd = vol;
+      }
+    }
+    const totalVolume = buyVolumeUsd + sellVolumeUsd;
+    tradeFlow = {
+      trades: tradeRows.length,
+      uniqueWallets: wallets.size,
+      buyCount,
+      sellCount,
+      buyVolumeUsd,
+      sellVolumeUsd,
+      whaleThresholdUsd,
+      whaleBuyUsd,
+      whaleSellUsd,
+      whaleNetUsd: whaleBuyUsd - whaleSellUsd,
+      anomalousCount,
+      anomalousVolumeSharePct:
+        totalVolume > 0 ? (anomalousVolumeUsd / totalVolume) * 100 : null,
+      largestBuyUsd,
+      largestSellUsd,
+      windowStart,
+      windowEnd,
+    };
+  }
+
+  let holderTrend: DeepCheck["holderTrend"] = null;
+  const chart = deep?.holdersChart?.data?.attributes?.token_holders_list ?? [];
+  const points = chart.filter(
+    (p) => Array.isArray(p) && typeof p[1] === "number",
+  );
+  if (points.length >= 2) {
+    const fromCount = points[0][1];
+    const toCount = points[points.length - 1][1];
+    holderTrend = {
+      days: points.length,
+      fromCount,
+      toCount,
+      changePct:
+        fromCount > 0 ? ((toCount - fromCount) / fromCount) * 100 : null,
+    };
+  }
+
+  return {
+    developerAddress: info?.developer_address ?? null,
+    developerHoldingPct: num(info?.developer_holding_percentage),
+    // CoinGecko reports "unknown" for most Solana tokens — only an
+    // explicit true/"yes" is a honeypot flag, explicit false/"no" is
+    // clear, anything else is undetermined (null).
+    isHoneypot:
+      info?.is_honeypot === true || info?.is_honeypot === "yes"
+        ? true
+        : info?.is_honeypot === false || info?.is_honeypot === "no"
+          ? false
+          : null,
+    gtScore: num(info?.gt_score),
+    gtScoreDetails: info?.gt_score_details ?? null,
+    websites: (info?.websites ?? []).filter(
+      (w) => typeof w === "string" && w.length > 0,
+    ),
+    twitterHandle: info?.twitter_handle ?? null,
+    telegramHandle: info?.telegram_handle ?? null,
+    discordUrl: info?.discord_url ?? null,
+    tradeFlow,
+    holderTrend,
+    token2022: mintAuthorities?.available
+      ? {
+          isToken2022: mintAuthorities.isToken2022 ?? false,
+          extensions: mintAuthorities.extensions ?? [],
+        }
+      : null,
+  };
+}
+
 export function composeMemo(input: MemoInput): Memo {
   const {
     tokenAddress,
@@ -161,6 +366,7 @@ export function composeMemo(input: MemoInput): Memo {
     scanId,
     holderSource = "none",
     holderCount = null,
+    deep: deepInput = null,
   } = input;
   const attr = token.data?.attributes ?? {};
   const poolList: CgPool[] = pools.data ?? [];
@@ -320,6 +526,97 @@ export function composeMemo(input: MemoInput): Memo {
     },
   ];
 
+  // Deep check lines go before the fingerprint line (always last).
+  const deep = computeDeepCheck(deepInput, mintAuthorities, topPoolReserve);
+  if (deep) {
+    const deepLines: MemoLine[] = [];
+    if (deep.developerAddress) {
+      deepLines.push({
+        text: `Developer wallet ${deep.developerAddress} holds ${deep.developerHoldingPct !== null ? `${deep.developerHoldingPct.toFixed(2)}%` : "an unknown share"} of supply.`,
+        citations: [
+          cgCite,
+          {
+            label: "Solscan",
+            url: `https://solscan.io/account/${deep.developerAddress}`,
+          },
+        ],
+      });
+    }
+    if (deep.isHoneypot !== null) {
+      deepLines.push({
+        text: deep.isHoneypot
+          ? `Honeypot check: CoinGecko flags this token as a honeypot — buying may work while selling is blocked.`
+          : `Honeypot check: not flagged as a honeypot by CoinGecko.`,
+        citations: [cgCite],
+      });
+    }
+    if (deep.tradeFlow) {
+      const tf = deep.tradeFlow;
+      deepLines.push({
+        text: `Trade flow (last ${tf.trades} trades on the largest pool, ${tf.uniqueWallets} wallets): ${tf.buyCount} buys (${fmtUsd(tf.buyVolumeUsd)}) vs ${tf.sellCount} sells (${fmtUsd(tf.sellVolumeUsd)}). Whale trades (≥ ${fmtUsd(tf.whaleThresholdUsd)}) net ${tf.whaleNetUsd >= 0 ? "bought" : "sold"} ${fmtUsd(Math.abs(tf.whaleNetUsd))}. Largest single sell ${fmtUsd(tf.largestSellUsd)}, largest buy ${fmtUsd(tf.largestBuyUsd)}.`,
+        citations: [poolCite],
+      });
+      deepLines.push({
+        text: `Anomalous (wash/bot-like) trades: ${tf.anomalousCount} of ${tf.trades}${tf.anomalousVolumeSharePct !== null ? `, ${tf.anomalousVolumeSharePct.toFixed(1)}% of analysed volume` : ""}, as flagged by GeckoTerminal.`,
+        citations: [poolCite],
+      });
+    }
+    if (deep.holderTrend) {
+      const ht = deep.holderTrend;
+      deepLines.push({
+        text: `Holder trend: ${fmtNum(ht.fromCount)} → ${fmtNum(ht.toCount)} holders over the last ${ht.days} daily snapshots (${fmtPct(ht.changePct)}).`,
+        citations: [cgCite],
+      });
+    }
+    if (deep.gtScore !== null) {
+      const d = deep.gtScoreDetails;
+      deepLines.push({
+        text: `GT Score ${deep.gtScore.toFixed(1)}/100${d ? ` (pool ${d.pool ?? "n/a"}, transactions ${d.transaction ?? "n/a"}, creation ${d.creation ?? "n/a"}, info ${d.info ?? "n/a"}, holders ${d.holders ?? "n/a"})` : ""} — GeckoTerminal's trust score.`,
+        citations: [cgCite],
+      });
+    }
+    if (deep.token2022) {
+      if (!deep.token2022.isToken2022) {
+        deepLines.push({
+          text: `Token standard: classic SPL Token (no Token-2022 extensions).`,
+          citations: [solscanCite],
+        });
+      } else if (deep.token2022.extensions.length === 0) {
+        deepLines.push({
+          text: `Token standard: Token-2022 with no mint extensions.`,
+          citations: [solscanCite],
+        });
+      } else {
+        const parts = deep.token2022.extensions.map((e) => {
+          if (e.name === "TransferFeeConfig" && e.transferFeeBps !== undefined)
+            return `TransferFeeConfig (${(e.transferFeeBps / 100).toFixed(2)}% fee on every transfer)`;
+          if (e.name === "PermanentDelegate" && e.delegate)
+            return `PermanentDelegate (${e.delegate} can move or burn any holder's tokens)`;
+          if (e.name === "TransferHook" && e.hookProgramId)
+            return `TransferHook (program ${e.hookProgramId} runs on every transfer)`;
+          return e.name;
+        });
+        deepLines.push({
+          text: `Token standard: Token-2022 with extensions: ${parts.join(", ")}. Parsed from the mint account bytes on Solana RPC.`,
+          citations: [solscanCite],
+        });
+      }
+    }
+    const presence: string[] = [];
+    if (deep.websites.length > 0) presence.push(`website ${deep.websites[0]}`);
+    if (deep.twitterHandle) presence.push(`X @${deep.twitterHandle}`);
+    if (deep.telegramHandle) presence.push(`Telegram @${deep.telegramHandle}`);
+    if (deep.discordUrl) presence.push(`Discord ${deep.discordUrl}`);
+    deepLines.push({
+      text:
+        presence.length > 0
+          ? `Public presence: ${presence.join(", ")}.`
+          : `Public presence: no website or social accounts listed on CoinGecko.`,
+      citations: [cgCite],
+    });
+    lines.splice(lines.length - 1, 0, ...deepLines);
+  }
+
   const flags: RiskFlag[] = [];
   if (liquidity !== null && liquidity < 10_000) {
     flags.push({
@@ -409,6 +706,82 @@ export function composeMemo(input: MemoInput): Memo {
       citations: [holderCite],
     });
   }
+  if (deep?.isHoneypot) {
+    flags.push({
+      level: "high",
+      text: `Flagged as a honeypot by CoinGecko — selling may be blocked.`,
+      citations: [cgCite],
+    });
+  }
+  if (deep?.developerHoldingPct !== null && deep?.developerHoldingPct !== undefined) {
+    if (deep.developerHoldingPct > 20) {
+      flags.push({
+        level: "high",
+        text: `Developer wallet holds ${deep.developerHoldingPct.toFixed(1)}% of supply — one wallet can crash the price.`,
+        citations: [cgCite],
+      });
+    } else if (deep.developerHoldingPct > 10) {
+      flags.push({
+        level: "caution",
+        text: `Developer wallet holds ${deep.developerHoldingPct.toFixed(1)}% of supply.`,
+        citations: [cgCite],
+      });
+    }
+  }
+  if (
+    deep?.tradeFlow?.anomalousVolumeSharePct !== null &&
+    deep?.tradeFlow?.anomalousVolumeSharePct !== undefined &&
+    deep.tradeFlow.anomalousVolumeSharePct > 50
+  ) {
+    flags.push({
+      level: "caution",
+      text: `Over half of recent trade volume (${deep.tradeFlow.anomalousVolumeSharePct.toFixed(1)}%) is flagged anomalous (wash/bot-like) — volume may be manufactured.`,
+      citations: [poolCite],
+    });
+  }
+  if (
+    deep?.tradeFlow &&
+    topPoolReserve !== null &&
+    topPoolReserve > 0 &&
+    deep.tradeFlow.whaleNetUsd < -0.02 * topPoolReserve
+  ) {
+    flags.push({
+      level: "caution",
+      text: `Whales net sold ${fmtUsd(Math.abs(deep.tradeFlow.whaleNetUsd))} in the last ${deep.tradeFlow.trades} trades — large holders are exiting.`,
+      citations: [poolCite],
+    });
+  }
+  for (const ext of deep?.token2022?.extensions ?? []) {
+    if (ext.name === "PermanentDelegate") {
+      flags.push({
+        level: "high",
+        text: `Token-2022 PermanentDelegate is set — the delegate can move or burn any holder's tokens without consent.`,
+        citations: [solscanCite],
+      });
+    } else if (ext.name === "TransferHook") {
+      flags.push({
+        level: "caution",
+        text: `Token-2022 TransferHook is set — a custom program runs on every transfer and could block sells.`,
+        citations: [solscanCite],
+      });
+    } else if (
+      ext.name === "TransferFeeConfig" &&
+      ext.transferFeeBps !== undefined &&
+      ext.transferFeeBps > 0
+    ) {
+      flags.push({
+        level: ext.transferFeeBps >= 1000 ? "high" : "caution",
+        text: `Token-2022 transfer fee of ${(ext.transferFeeBps / 100).toFixed(2)}% is taken on every transfer.`,
+        citations: [solscanCite],
+      });
+    } else if (ext.name === "NonTransferable") {
+      flags.push({
+        level: "high",
+        text: `Token-2022 NonTransferable is set — tokens cannot be transferred after minting.`,
+        citations: [solscanCite],
+      });
+    }
+  }
   if (flags.length === 0) {
     flags.push({
       level: "info",
@@ -443,6 +816,7 @@ export function composeMemo(input: MemoInput): Memo {
     holderSource,
     liquidityUsd: liquidity,
     change24h,
+    deep,
   };
 }
 
@@ -459,6 +833,7 @@ export function crossCheckMemo(
   mintAuthorities: MintAuthorities | null = null,
   fingerprint: string | null = null,
   holderCount: number | null = null,
+  deepInput: DeepCheckInput | null = null,
 ): boolean {
   try {
     const attr = token.data?.attributes ?? {};
@@ -562,11 +937,43 @@ export function crossCheckMemo(
     ) {
       return false;
     }
-    // Fingerprint line must carry the fingerprint of the stored data.
+    // Fingerprint line is always last and must carry the fingerprint.
     if (fingerprint !== null) {
       if (memo.fingerprint !== fingerprint) return false;
-      if (!(memo.lines[9]?.text ?? "").includes(fingerprint.slice(0, 16)))
+      if (
+        !(memo.lines[memo.lines.length - 1]?.text ?? "").includes(
+          fingerprint.slice(0, 16),
+        )
+      )
         return false;
+    }
+    // Deep check: recompute from the stored payloads and verify the memo
+    // carries the same numbers.
+    const deep = computeDeepCheck(
+      deepInput,
+      mintAuthorities,
+      num(topPool?.attributes?.reserve_in_usd),
+    );
+    if (deep) {
+      const allText = memo.lines.map((l) => l.text).join("\n");
+      if (deep.developerAddress && !allText.includes(deep.developerAddress))
+        return false;
+      if (
+        deep.developerHoldingPct !== null &&
+        !allText.includes(`${deep.developerHoldingPct.toFixed(2)}%`)
+      )
+        return false;
+      if (deep.tradeFlow) {
+        if (!allText.includes(`last ${deep.tradeFlow.trades} trades`))
+          return false;
+        if (!allText.includes(fmtUsd(deep.tradeFlow.buyVolumeUsd)))
+          return false;
+        if (!allText.includes(fmtUsd(deep.tradeFlow.sellVolumeUsd)))
+          return false;
+      }
+      if (deep.gtScore !== null && !allText.includes(deep.gtScore.toFixed(1)))
+        return false;
+      if (JSON.stringify(memo.deep) !== JSON.stringify(deep)) return false;
     }
     return true;
   } catch {

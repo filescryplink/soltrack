@@ -1,5 +1,12 @@
 import { NextResponse } from "next/server";
-import { getToken, getTokenInfo, getTokenPools, getTopHolders } from "@/lib/coingecko";
+import {
+  getHoldersChart,
+  getPoolTrades,
+  getToken,
+  getTokenInfo,
+  getTokenPools,
+  getTopHolders,
+} from "@/lib/coingecko";
 import {
   getMintAuthorities,
   getTokenLargestAccounts,
@@ -15,7 +22,12 @@ import {
   saveScanMemo,
   type StoredScan,
 } from "@/lib/store";
-import { composeMemo, crossCheckMemo, type Memo } from "@/lib/memo";
+import {
+  composeMemo,
+  crossCheckMemo,
+  largestReservePool,
+  type Memo,
+} from "@/lib/memo";
 import { computeFingerprint, verifyFingerprint } from "@/lib/fingerprint";
 import { hashPassword, passwordTag, verifyPassword } from "@/lib/password";
 import { clientIp, rateLimit } from "@/lib/ratelimit";
@@ -295,17 +307,26 @@ async function runScan(
       }
     }
 
-    // All independent upstream calls in parallel (4 CoinGecko + 3 Solana RPC).
-    const [token, pools, largest, supply, mint, topHolders, tokenInfo] =
-      await Promise.allSettled([
-        getToken(address),
-        getTokenPools(address),
-        getTokenLargestAccounts(address),
-        getTokenSupply(address),
-        getMintAuthorities(address),
-        getTopHolders(address, 40),
-        getTokenInfo(address),
-      ]);
+    // All independent upstream calls in parallel (5 CoinGecko + 3 Solana RPC).
+    const [
+      token,
+      pools,
+      largest,
+      supply,
+      mint,
+      topHolders,
+      tokenInfo,
+      holdersChart,
+    ] = await Promise.allSettled([
+      getToken(address),
+      getTokenPools(address),
+      getTokenLargestAccounts(address),
+      getTokenSupply(address),
+      getMintAuthorities(address),
+      getTopHolders(address, 40),
+      getTokenInfo(address),
+      getHoldersChart(address, 30),
+    ]);
 
     if (token.status === "rejected") {
       const status = (token.reason as { status?: number } | null)?.status;
@@ -322,6 +343,19 @@ async function runScan(
     }
 
     const poolsData = pools.status === "fulfilled" ? pools.value : { data: [] };
+
+    // Deep check trade flow needs the largest pool's address, so it runs
+    // as a second wave. Failure degrades to no trade-flow section.
+    const topPoolAddress =
+      largestReservePool(poolsData.data ?? [])?.attributes?.address ?? null;
+    let poolTrades = null;
+    if (topPoolAddress) {
+      try {
+        poolTrades = await getPoolTrades(topPoolAddress);
+      } catch {
+        poolTrades = null;
+      }
+    }
     const supplyData =
       supply.status === "fulfilled" ? supply.value.value : null;
     const mintData = mint.status === "fulfilled" ? mint.value : null;
@@ -375,6 +409,10 @@ async function runScan(
         topHolders.status === "fulfilled" ? topHolders.value : null,
       coingeckoTokenInfo:
         tokenInfo.status === "fulfilled" ? tokenInfo.value : null,
+      // Deep-check raw payloads, same storage pattern as above.
+      coingeckoPoolTrades: poolTrades,
+      coingeckoHoldersChart:
+        holdersChart.status === "fulfilled" ? holdersChart.value : null,
       holderSource,
       holderCount,
     };
@@ -414,6 +452,12 @@ async function runScan(
     const storedFingerprint = stored.fingerprint ?? null;
     const storedHolderSource = storedSolana.holderSource ?? "none";
     const storedHolderCount = storedSolana.holderCount ?? null;
+    const storedDeep = {
+      tokenInfo:
+        storedSolana.coingeckoTokenInfo?.data?.attributes ?? null,
+      trades: storedSolana.coingeckoPoolTrades ?? null,
+      holdersChart: storedSolana.coingeckoHoldersChart ?? null,
+    };
 
     const memo = composeMemo({
       tokenAddress: address,
@@ -426,6 +470,7 @@ async function runScan(
       scanId,
       holderSource: storedHolderSource,
       holderCount: storedHolderCount,
+      deep: storedDeep,
     });
 
     // 4. Cross-check every number against the stored data; abort on mismatch.
@@ -438,6 +483,7 @@ async function runScan(
       storedMint,
       storedFingerprint,
       storedHolderCount,
+      storedDeep,
     );
     if (!ok) {
       return {

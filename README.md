@@ -38,6 +38,30 @@ to the source page it came from** — nothing is invented.
    fingerprint is shown with a **Verify** button that recomputes it from the
    stored scan (`GET /api/diligence?scanId=N`).
 
+## Deep check
+
+Every scan also runs a deep check, composed from the same stored raw data
+and covered by the same cross-check and fingerprint:
+
+- **Developer wallet** — deployer address and the share of supply it still
+  holds (CoinGecko token info), with a Solscan link.
+- **Honeypot flag** — CoinGecko's `is_honeypot`, normalised honestly: it
+  reports `"unknown"` for most Solana tokens, and only an explicit
+  true/"yes" is treated as flagged.
+- **Trade flow** — the largest pool's last 300 trades (CoinGecko pool
+  trades): buy/sell counts and USD volume, unique wallets, whale net flow
+  (a whale trade is ≥ 1% of pool reserve, clamped to $100–$2,500), largest
+  single buy/sell, and the share of volume GeckoTerminal flags anomalous
+  (wash/bot-like).
+- **Holder trend** — holder count across the last 30 daily snapshots
+  (CoinGecko holders chart).
+- **GT Score** — GeckoTerminal's 0–100 trust score with its breakdown.
+- **Token-2022 extensions** — parsed from the mint account bytes read over
+  Solana RPC (transfer fee, permanent delegate, transfer hook,
+  non-transferable, metadata, …). A permanent delegate or a high transfer
+  fee raises a risk flag.
+- **Public presence** — website and social accounts listed on CoinGecko.
+
 ## Interface and request efficiency
 
 The UI is a ChatGPT-style conversation: a collapsible left sidebar (hamburger
@@ -56,8 +80,9 @@ Repeat scans are cheap and honest about it:
 - Concurrent scans of the same token share one upstream run (in-flight
   dedupe), and the client runs one request at a time, cancelling the
   previous one when a new scan is sent. There is no polling.
-- All seven upstream calls (4 CoinGecko + 3 Solana RPC) run in parallel,
-  and database initialisation is memoised per warm serverless instance.
+- All independent upstream calls run in parallel (5 CoinGecko + 3 Solana
+  RPC, then the largest pool's trades), and database initialisation is
+  memoised per warm serverless instance.
 
 **Private scans.** The history sidebar is public — every visitor sees the
 same list. For a check that should stay private, turn on the **Private**
@@ -152,6 +177,13 @@ CoinGecko API is the core data source of SolTrack:
   FDV, total reserve (liquidity), 24h volume and 24h price change.
 - `GET /onchain/networks/solana/tokens/{address}/pools` — liquidity pools for
   the token: reserve, volume, transactions, pool creation time.
+- `GET /onchain/networks/solana/tokens/{address}/top_holders` and
+  `.../tokens/{address}/info` — top holders, holder count/distribution,
+  developer wallet and holding share, honeypot flag, GT Score, socials.
+- `GET /onchain/networks/solana/pools/{pool}/trades` — the largest pool's
+  last 300 trades for the deep-check trade-flow analysis.
+- `GET /onchain/networks/solana/tokens/{address}/holders_chart` — 30-day
+  holder-count trend.
 
 Every market figure shown in the memo comes from these endpoints, and each one
 links back to the CoinGecko / GeckoTerminal page for the token or pool.
@@ -173,7 +205,9 @@ Solana RPC:
   authority are parsed straight from the SPL Token mint account bytes
   (option flag + 32-byte pubkey each). A revoked mint authority means no one
   can mint new tokens; a set freeze authority means that authority can freeze
-  any token account. No third-party flag is trusted for this.
+  any token account. No third-party flag is trusted for this. For Token-2022
+  mints the extension TLV entries after the base mint are parsed the same
+  way (transfer fee, permanent delegate, transfer hook, …).
 
 Holder concentration is the main onchain risk signal in the memo. Solscan links
 are provided for the token and every listed wallet.

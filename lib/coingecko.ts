@@ -113,7 +113,29 @@ export interface CgTokenInfoAttributes {
   holders?: CgTokenInfoHolders;
   mint_authority?: string | null;
   freeze_authority?: string | null;
-  is_honeypot?: boolean;
+  /**
+   * Honeypot status as reported by CoinGecko. In practice this is the
+   * string "unknown" for most Solana tokens; only an explicit true/"yes"
+   * counts as flagged (see computeDeepCheck normalization).
+   */
+  is_honeypot?: boolean | string | null;
+  /** Deployer wallet address (deep check). */
+  developer_address?: string | null;
+  /** Share of supply held by the developer wallet, in percent. */
+  developer_holding_percentage?: number | null;
+  /** GeckoTerminal trust score 0-100 with per-area breakdown. */
+  gt_score?: number | null;
+  gt_score_details?: {
+    pool?: number;
+    transaction?: number;
+    creation?: number;
+    info?: number;
+    holders?: number;
+  } | null;
+  websites?: string[];
+  twitter_handle?: string | null;
+  telegram_handle?: string | null;
+  discord_url?: string | null;
 }
 
 export interface CgTokenInfoResponse {
@@ -158,4 +180,52 @@ export async function getTokenInfo(
   return (await cgGet(
     `/onchain/networks/solana/tokens/${address}/info`,
   )) as CgTokenInfoResponse;
+}
+
+export interface CgTradeAttributes {
+  block_timestamp?: string;
+  tx_hash?: string;
+  tx_from_address?: string;
+  kind?: "buy" | "sell";
+  volume_in_usd?: string;
+  /** GeckoTerminal flags trades that look like wash/bot activity. */
+  is_anomalous?: boolean;
+}
+
+export interface CgTradesResponse {
+  data?: { id?: string; type?: string; attributes?: CgTradeAttributes }[];
+}
+
+/**
+ * Recent trades on a pool (up to 300), newest first. Each trade carries
+ * the trader wallet, buy/sell kind, USD volume and an anomalous flag —
+ * the raw material for the deep-check trade-flow analysis.
+ */
+export async function getPoolTrades(
+  poolAddress: string,
+): Promise<CgTradesResponse> {
+  return (await cgGet(
+    `/onchain/networks/solana/pools/${poolAddress}/trades`,
+  )) as CgTradesResponse;
+}
+
+export interface CgHoldersChartResponse {
+  data?: {
+    id?: string;
+    type?: string;
+    attributes?: {
+      /** [ISO timestamp, holder count] pairs, oldest first. */
+      token_holders_list?: [string, number][];
+    };
+  };
+}
+
+/** Holder-count history for a token (daily snapshots). */
+export async function getHoldersChart(
+  address: string,
+  days = 30,
+): Promise<CgHoldersChartResponse> {
+  return (await cgGet(
+    `/onchain/networks/solana/tokens/${address}/holders_chart?days=${days}`,
+  )) as CgHoldersChartResponse;
 }
