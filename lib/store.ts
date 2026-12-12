@@ -15,8 +15,9 @@
 //
 // Private scans: a scan saved with is_private = 1 is excluded from the
 // public history list and never serves as the recent-scan cache for other
-// visitors. It stays reachable by its scan ID (link-only), so the audit
-// fingerprint can still be verified by whoever ran it.
+// visitors. It is protected by a user-chosen password (only a scrypt hash
+// is stored, see lib/password.ts): viewing or verifying it requires that
+// password, so the audit fingerprint stays checkable by whoever ran it.
 import { createClient, type Client } from "@libsql/client";
 import fs from "node:fs";
 import path from "node:path";
@@ -70,7 +71,8 @@ async function doInitDb(): Promise<void> {
     symbol TEXT,
     name TEXT,
     verdict TEXT,
-    is_private INTEGER NOT NULL DEFAULT 0
+    is_private INTEGER NOT NULL DEFAULT 0,
+    password_hash TEXT
   )`);
   // Migrations for databases created before these columns existed.
   const cols = await db.execute(`PRAGMA table_info(scans)`);
@@ -86,6 +88,9 @@ async function doInitDb(): Promise<void> {
     await db.execute(
       `ALTER TABLE scans ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0`,
     );
+  }
+  if (!existing.has("password_hash")) {
+    await db.execute(`ALTER TABLE scans ADD COLUMN password_hash TEXT`);
   }
   // History sidebar + recent-scan cache lookups.
   await db.execute(
@@ -121,11 +126,13 @@ export async function saveScan(input: {
   symbol: string | null;
   name: string | null;
   isPrivate?: boolean;
+  /** scrypt hash of the private-scan password (never the password). */
+  passwordHash?: string | null;
 }): Promise<number> {
   const db = getDb();
   const res = await db.execute({
-    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name, is_private)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name, is_private, password_hash)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.tokenAddress,
       new Date().toISOString(),
@@ -136,6 +143,7 @@ export async function saveScan(input: {
       input.symbol,
       input.name,
       input.isPrivate ? 1 : 0,
+      input.passwordHash ?? null,
     ],
   });
   return Number(res.lastInsertRowid);
@@ -154,10 +162,11 @@ export interface StoredScan {
   name: string | null;
   verdict: string | null;
   is_private: number;
+  password_hash: string | null;
 }
 
 const SCAN_COLUMNS =
-  "id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint, symbol, name, verdict, is_private";
+  "id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint, symbol, name, verdict, is_private, password_hash";
 
 /** Decrypt the payload columns of a stored row in place. */
 function decryptRow(row: StoredScan): StoredScan {

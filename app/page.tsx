@@ -224,8 +224,21 @@ export default function Home() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [historyError, setHistoryError] = useState(false);
   const [input, setInput] = useState("");
-  // Private mode: the scan is stored but kept out of the public history.
+  // Private mode: the scan is stored but kept out of the public history,
+  // protected by a user-chosen password (kept in memory only, never saved
+  // in the browser). Turning it on opens a popup with a notice + password.
   const [privateMode, setPrivateMode] = useState(false);
+  const [privatePassword, setPrivatePassword] = useState("");
+  const [showPrivateModal, setShowPrivateModal] = useState(false);
+  const [modalPassword, setModalPassword] = useState("");
+  const [modalConfirm, setModalConfirm] = useState("");
+  const [modalError, setModalError] = useState<string | null>(null);
+  // Reopen a private scan by ID + password (sidebar form).
+  const [reopenId, setReopenId] = useState("");
+  const [reopenPassword, setReopenPassword] = useState("");
+  const [reopenError, setReopenError] = useState<string | null>(null);
+  // Password for the private scan currently on screen (for Verify).
+  const [activePassword, setActivePassword] = useState("");
   const [threadAddress, setThreadAddress] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -300,7 +313,12 @@ export default function Home() {
       const res = await fetch("/api/diligence", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ address: trimmed, force, private: privateMode }),
+        body: JSON.stringify({
+          address: trimmed,
+          force,
+          private: privateMode,
+          password: privateMode ? privatePassword : undefined,
+        }),
         signal: controller.signal,
       });
       const data = await res.json();
@@ -308,6 +326,7 @@ export default function Home() {
       const r = data as ScanResult;
       setResult(r);
       setActiveScanId(r.scanId);
+      setActivePassword(r.isPrivate ? privatePassword : "");
       // Private scans never enter the (public) history sidebar.
       if (!r.isPrivate) rememberInHistory(r);
     } catch (e) {
@@ -351,6 +370,85 @@ export default function Home() {
     }
   }
 
+  function togglePrivate() {
+    if (privateMode) {
+      setPrivateMode(false);
+      setPrivatePassword("");
+      return;
+    }
+    setModalPassword("");
+    setModalConfirm("");
+    setModalError(null);
+    setShowPrivateModal(true);
+  }
+
+  function enablePrivate() {
+    if (modalPassword.length < 4) {
+      setModalError("Password must be at least 4 characters.");
+      return;
+    }
+    if (modalPassword !== modalConfirm) {
+      setModalError("Passwords do not match.");
+      return;
+    }
+    setPrivatePassword(modalPassword);
+    setPrivateMode(true);
+    setShowPrivateModal(false);
+    setModalPassword("");
+    setModalConfirm("");
+    setModalError(null);
+    inputRef.current?.focus();
+  }
+
+  async function openPrivateScan() {
+    const id = Number(reopenId.trim());
+    if (!Number.isInteger(id) || id <= 0) {
+      setReopenError("Enter the scan ID number.");
+      return;
+    }
+    if (!reopenPassword) {
+      setReopenError("Enter the scan password.");
+      return;
+    }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    setVerifyResult(null);
+    setReopenError(null);
+    closeSidebarOnMobile();
+    try {
+      const res = await fetch(`/api/diligence?scanId=${id}&view=full`, {
+        headers: { "x-scan-password": reopenPassword },
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          data.code === "password_required"
+            ? "Wrong password for that scan."
+            : (data.error ?? "Could not load scan"),
+        );
+      }
+      const r = data as ScanResult;
+      setThreadAddress(r.tokenAddress);
+      setResult(r);
+      setActiveScanId(r.scanId);
+      setActivePassword(reopenPassword);
+      setReopenPassword("");
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      setReopenError(e instanceof Error ? e.message : "Could not load scan");
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
   function newScan() {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -375,7 +473,11 @@ export default function Home() {
     setVerifying(true);
     setVerifyResult(null);
     try {
-      const res = await fetch(`/api/diligence?scanId=${scanId}`);
+      const res = await fetch(`/api/diligence?scanId=${scanId}`, {
+        headers: activePassword
+          ? { "x-scan-password": activePassword }
+          : undefined,
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Verify failed");
       setVerifyResult({ match: data.match, fingerprint: data.fingerprint });
@@ -462,6 +564,37 @@ export default function Home() {
         </nav>
 
         <div className="sidebar-footer">
+          <form
+            className="reopen-private"
+            onSubmit={(e) => {
+              e.preventDefault();
+              openPrivateScan();
+            }}
+          >
+            <p className="reopen-label">
+              <LockIcon /> Open private scan
+            </p>
+            <input
+              value={reopenId}
+              onChange={(e) => setReopenId(e.target.value)}
+              placeholder="Scan ID"
+              inputMode="numeric"
+              autoComplete="off"
+              aria-label="Private scan ID"
+            />
+            <input
+              type="password"
+              value={reopenPassword}
+              onChange={(e) => setReopenPassword(e.target.value)}
+              placeholder="Password"
+              autoComplete="off"
+              aria-label="Private scan password"
+            />
+            <button type="submit" className="reopen-btn">
+              Open
+            </button>
+            {reopenError && <p className="reopen-error">{reopenError}</p>}
+          </form>
           <p>
             Long Tail hackathon · AI Agents track.
             <br />
@@ -555,8 +688,9 @@ export default function Home() {
                     {result.isPrivate && (
                       <div className="cache-banner">
                         <span>
-                          Private scan — stored for audit verification, but not
-                          shown in the public history.
+                          Private scan #{result.scanId} — not shown in the
+                          public history. Save the scan ID and your password
+                          to reopen it later.
                         </span>
                       </div>
                     )}
@@ -793,7 +927,7 @@ export default function Home() {
                   ? "Private mode on — this scan will not appear in the public history"
                   : "Private mode off — turn on to keep this scan out of the public history"
               }
-              onClick={() => setPrivateMode((p) => !p)}
+              onClick={togglePrivate}
             >
               <LockIcon />
               <span>Private</span>
@@ -829,11 +963,75 @@ export default function Home() {
           </form>
           <p className="composer-note">
             {privateMode
-              ? "Private mode: this scan is stored for audit verification but will not appear in the public history."
+              ? "Private mode: this scan will not appear in the public history and is protected by your password."
               : "SolTrack can make mistakes. Every figure links to its CoinGecko or Solana source — check the citations before you trade."}
           </p>
         </div>
       </div>
+
+      {showPrivateModal && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Private scan"
+          onClick={() => setShowPrivateModal(false)}
+        >
+          <form
+            className="modal"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              enablePrivate();
+            }}
+          >
+            <h2>
+              <LockIcon /> Private scan
+            </h2>
+            <p className="modal-notice">
+              This scan will <strong>not</strong> appear in the public
+              history. It is stored encrypted and protected by a password
+              you choose. To view or verify it later you will need its scan
+              ID and this password. If you forget the password, the scan
+              cannot be recovered.
+            </p>
+            <label className="modal-field">
+              <span>Password</span>
+              <input
+                type="password"
+                value={modalPassword}
+                onChange={(e) => setModalPassword(e.target.value)}
+                placeholder="At least 4 characters"
+                autoComplete="new-password"
+                autoFocus
+              />
+            </label>
+            <label className="modal-field">
+              <span>Confirm password</span>
+              <input
+                type="password"
+                value={modalConfirm}
+                onChange={(e) => setModalConfirm(e.target.value)}
+                placeholder="Type it again"
+                autoComplete="new-password"
+              />
+            </label>
+            {modalError && <p className="modal-error">{modalError}</p>}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="modal-cancel"
+                onClick={() => setShowPrivateModal(false)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="modal-enable">
+                Enable private mode
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

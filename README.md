@@ -61,13 +61,18 @@ Repeat scans are cheap and honest about it:
 
 **Private scans.** The history sidebar is public — every visitor sees the
 same list. For a check that should stay private, turn on the **Private**
-toggle in the composer before scanning (API: `POST /api/diligence` with
-`{"address": "...", "private": true}`). A private scan is still stored —
-payloads encrypted at rest when `DATA_ENCRYPTION_KEY` is set — so its audit
-fingerprint can be verified by scan ID, but it never appears in the public
-history list and never serves as the recent-scan cache for other visitors.
-Private scans always run live. Anyone who knows the scan ID can still open
-or verify that scan (link-only access); there are no accounts.
+toggle in the composer: a popup explains the terms and asks for a password
+(API: `POST /api/diligence` with
+`{"address": "...", "private": true, "password": "..."}`). A private scan
+is still stored — payloads encrypted at rest when `DATA_ENCRYPTION_KEY` is
+set, and only a scrypt hash of the password is kept — but it never appears
+in the public history list and never serves as the recent-scan cache for
+other visitors. Private scans always run live. To view or verify one later,
+open it from the sidebar's **Open private scan** form with its scan ID and
+password (API: `GET /api/diligence?scanId=N[&view=full]` with an
+`x-scan-password` header; wrong or missing password returns `401`). There
+is no password recovery — a forgotten password means the scan cannot be
+opened again.
 
 ## Run locally
 
