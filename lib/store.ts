@@ -221,6 +221,8 @@ export interface ScanSummary {
  * History sidebar list. Reads only the plaintext summary columns, so the
  * large (possibly encrypted) payload columns never leave the database.
  * Private scans are excluded — they never appear in the public history.
+ * One entry per token: only the latest check of each token is listed,
+ * re-scanning a token replaces its entry instead of adding a duplicate.
  */
 export async function listRecentScans(
   limit = 50,
@@ -230,8 +232,12 @@ export async function listRecentScans(
   const res = await db.execute({
     sql: `SELECT id, token_address, created_at, symbol, name, verdict
           FROM scans
-          WHERE memo_json IS NOT NULL AND is_private = 0
-            AND (? IS NULL OR id < ?)
+          WHERE id IN (
+            SELECT MAX(id) FROM scans
+            WHERE memo_json IS NOT NULL AND is_private = 0
+            GROUP BY token_address
+          )
+          AND (? IS NULL OR id < ?)
           ORDER BY id DESC
           LIMIT ?`,
     args: [beforeId ?? null, beforeId ?? null, limit],
@@ -263,7 +269,8 @@ export async function getLatestScanForToken(
  * Private history for one password: summary list of the private scans
  * whose lookup tag matches (see lib/password.ts). Entering the password
  * is enough — no scan ID needed. Summary columns only, like the public
- * history; opening a scan still requires the password check.
+ * history; opening a scan still requires the password check. One entry
+ * per token: only the latest check of each token is listed.
  */
 export async function listPrivateScansByTag(
   tag: string,
@@ -274,8 +281,12 @@ export async function listPrivateScansByTag(
   const res = await db.execute({
     sql: `SELECT id, token_address, created_at, symbol, name, verdict
           FROM scans
-          WHERE memo_json IS NOT NULL AND is_private = 1 AND password_tag = ?
-            AND (? IS NULL OR id < ?)
+          WHERE id IN (
+            SELECT MAX(id) FROM scans
+            WHERE memo_json IS NOT NULL AND is_private = 1 AND password_tag = ?
+            GROUP BY token_address
+          )
+          AND (? IS NULL OR id < ?)
           ORDER BY id DESC
           LIMIT ?`,
     args: [tag, beforeId ?? null, beforeId ?? null, limit],

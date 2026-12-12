@@ -220,6 +220,34 @@ function LockIcon() {
   );
 }
 
+/** Solana logo: three slanted bars in the Solana purple-to-green gradient. */
+function SolanaLogo({ size = 56 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      role="img"
+      aria-label="Solana"
+    >
+      <defs>
+        <linearGradient id="solana-gradient" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#9945FF" />
+          <stop offset="35%" stopColor="#8752F3" />
+          <stop offset="60%" stopColor="#5497D5" />
+          <stop offset="82%" stopColor="#28E0B9" />
+          <stop offset="100%" stopColor="#19FB9B" />
+        </linearGradient>
+      </defs>
+      <g fill="url(#solana-gradient)">
+        <polygon points="6,3 21,3 18,7 3,7" />
+        <polygon points="3,10 18,10 21,14 6,14" />
+        <polygon points="6,17 21,17 18,21 3,21" />
+      </g>
+    </svg>
+  );
+}
+
 export default function Home() {
   // Sidebar starts closed on first visit (all screen sizes); the hamburger
   // in the topbar opens it.
@@ -308,7 +336,13 @@ export default function Home() {
       name: r.token?.name ?? null,
       verdict: r.memo.verdict,
     };
-    setHistory((prev) => [item, ...prev.filter((h) => h.id !== item.id)]);
+    // One entry per token: the newest check replaces older ones.
+    setHistory((prev) => [
+      item,
+      ...prev.filter(
+        (h) => h.id !== item.id && h.tokenAddress !== item.tokenAddress,
+      ),
+    ]);
   }
 
   async function loadMoreHistory() {
@@ -407,7 +441,15 @@ export default function Home() {
           verdict: r.memo.verdict,
         };
         setPrivateHistory((prev) =>
-          prev ? [item, ...prev.filter((h) => h.id !== item.id)] : prev,
+          prev
+            ? [
+                item,
+                ...prev.filter(
+                  (h) =>
+                    h.id !== item.id && h.tokenAddress !== item.tokenAddress,
+                ),
+              ]
+            : prev,
         );
       }
     } catch (e) {
@@ -802,7 +844,7 @@ export default function Home() {
         <div className="messages" ref={scrollRef}>
           {!hasThread && (
             <div className="empty">
-              <span className="logo logo-lg" aria-hidden="true">S</span>
+              <SolanaLogo size={56} />
               <h1>What token should I check?</h1>
               <p>
                 Paste a Solana token address. SolTrack pulls live CoinGecko
