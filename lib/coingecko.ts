@@ -13,9 +13,9 @@ async function cgGet(path: string): Promise<unknown> {
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
+    // Status only — upstream response bodies never reach the client.
     const err = new Error(
-      `CoinGecko ${path} failed: ${res.status} ${text.slice(0, 200)}`,
+      `CoinGecko request failed: ${res.status}`,
     ) as Error & { status?: number };
     err.status = res.status;
     throw err;

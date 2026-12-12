@@ -18,6 +18,7 @@ import {
 import { composeMemo, crossCheckMemo, type Memo } from "@/lib/memo";
 import { computeFingerprint, verifyFingerprint } from "@/lib/fingerprint";
 import { hashPassword, passwordTag, verifyPassword } from "@/lib/password";
+import { clientIp, rateLimit } from "@/lib/ratelimit";
 
 const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -40,6 +41,24 @@ const inFlight = new Map<
 >();
 
 type ResultSource = "live" | "cache" | "history";
+
+/**
+ * Error message safe to return to clients: configuration problems the
+ * operator must fix (missing/invalid env keys — these contain no secret
+ * values) pass through; everything else is generic so upstream response
+ * details never leak.
+ */
+function safeErrorMessage(e: unknown, fallback: string): string {
+  const msg = e instanceof Error ? e.message : "";
+  if (
+    msg.startsWith("DATA_ENCRYPTION_KEY") ||
+    msg.includes("is not set") ||
+    msg.startsWith("Stored scan payload")
+  ) {
+    return msg;
+  }
+  return fallback;
+}
 
 /** Build the API result from a stored scan row + its memo. No external calls. */
 function resultFromStored(
@@ -90,9 +109,12 @@ export async function GET(req: Request) {
     return await handleGet(req);
   } catch (e) {
     // e.g. encrypted payload read without DATA_ENCRYPTION_KEY, or an
-    // invalid key format — surface the clear message instead of a bare 500.
-    const msg = e instanceof Error ? e.message : "Request failed";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    // invalid key format — surface the clear config message instead of a
+    // bare 500; other errors stay generic.
+    return NextResponse.json(
+      { error: safeErrorMessage(e, "Request failed. Please try again.") },
+      { status: 500 },
+    );
   }
 }
 
@@ -132,10 +154,18 @@ async function handleGet(req: Request) {
 
   // Private scans are password-protected: viewing or verifying one needs
   // the password chosen at scan time, sent as a header (never in the URL,
-  // so it stays out of logs). Only its scrypt hash is stored.
+  // so it stays out of logs). Only its scrypt hash is stored. Attempts
+  // are rate-limited per IP against online guessing.
   if (stored.is_private === 1 && stored.password_hash) {
+    const limit = rateLimit(`pw:${clientIp(req)}`, 20, 600_000);
+    if (!limit.allowed) {
+      return NextResponse.json(
+        { error: "Too many password attempts. Try again later." },
+        { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } },
+      );
+    }
     const password = req.headers.get("x-scan-password") ?? "";
-    if (!verifyPassword(password, stored.password_hash)) {
+    if (password.length > 128 || !verifyPassword(password, stored.password_hash)) {
       return NextResponse.json(
         {
           error: "This private scan requires its password.",
@@ -191,6 +221,15 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
+  // Each scan costs upstream API calls; cap scans per IP so the
+  // CoinGecko quota cannot be burned by rotating addresses.
+  const scanLimit = rateLimit(`scan:${clientIp(req)}`, 30, 600_000);
+  if (!scanLimit.allowed) {
+    return NextResponse.json(
+      { error: "Too many scans. Try again in a few minutes." },
+      { status: 429, headers: { "Retry-After": String(scanLimit.retryAfterSec) } },
+    );
+  }
   const force = body.force === true;
   // Private scan: stored (encrypted at rest when a key is set) but excluded
   // from the public history and never used as cache for other visitors.
@@ -198,9 +237,12 @@ export async function POST(req: Request) {
   // stored); viewing or verifying it later requires that password.
   const isPrivate = body.private === true;
   const password = typeof body.password === "string" ? body.password : "";
-  if (isPrivate && password.length < 4) {
+  if (isPrivate && (password.length < 8 || password.length > 128)) {
     return NextResponse.json(
-      { error: "Private scans require a password of at least 4 characters." },
+      {
+        error:
+          "Private scans require a password of 8 to 128 characters.",
+      },
       { status: 400 },
     );
   }
@@ -406,7 +448,9 @@ async function runScan(
 
     return { status: 200, body: resultFromStored(stored, memo, "live") };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "Scan failed";
-    return { status: 500, body: { error: msg } };
+    return {
+      status: 500,
+      body: { error: safeErrorMessage(e, "Scan failed. Please try again.") },
+    };
   }
 }

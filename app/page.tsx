@@ -406,8 +406,8 @@ export default function Home() {
   }
 
   function enablePrivate() {
-    if (modalPassword.length < 4) {
-      setModalError("Password must be at least 4 characters.");
+    if (modalPassword.length < 8) {
+      setModalError("Password must be at least 8 characters.");
       return;
     }
     if (modalPassword !== modalConfirm) {
@@ -1077,7 +1077,7 @@ export default function Home() {
                 type="password"
                 value={modalPassword}
                 onChange={(e) => setModalPassword(e.target.value)}
-                placeholder="At least 4 characters"
+                placeholder="At least 8 characters"
                 autoComplete="new-password"
                 autoFocus
               />
