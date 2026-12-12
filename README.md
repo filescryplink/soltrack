@@ -59,6 +59,16 @@ Repeat scans are cheap and honest about it:
 - All seven upstream calls (4 CoinGecko + 3 Solana RPC) run in parallel,
   and database initialisation is memoised per warm serverless instance.
 
+**Private scans.** The history sidebar is public — every visitor sees the
+same list. For a check that should stay private, turn on the **Private**
+toggle in the composer before scanning (API: `POST /api/diligence` with
+`{"address": "...", "private": true}`). A private scan is still stored —
+payloads encrypted at rest when `DATA_ENCRYPTION_KEY` is set — so its audit
+fingerprint can be verified by scan ID, but it never appears in the public
+history list and never serves as the recent-scan cache for other visitors.
+Private scans always run live. Anyone who knows the scan ID can still open
+or verify that scan (link-only access); there are no accounts.
+
 ## Run locally
 
 ```bash

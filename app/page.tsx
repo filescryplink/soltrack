@@ -59,6 +59,8 @@ interface ScanResult {
   tokenAddress: string;
   createdAt: string;
   source: "live" | "cache" | "history";
+  /** Private scans are excluded from the public history list. */
+  isPrivate?: boolean;
   cacheAgeSec: number;
   token: TokenAttrs | null;
   pools: { attributes?: PoolAttrs }[];
@@ -201,6 +203,20 @@ function StopIcon() {
   );
 }
 
+function LockIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="5" y="11" width="14" height="9" rx="2" stroke="currentColor" strokeWidth="2" />
+      <path
+        d="M8 11V8a4 4 0 0 1 8 0v3"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export default function Home() {
   // Sidebar starts closed on first visit (all screen sizes); the hamburger
   // in the topbar opens it.
@@ -208,6 +224,8 @@ export default function Home() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [historyError, setHistoryError] = useState(false);
   const [input, setInput] = useState("");
+  // Private mode: the scan is stored but kept out of the public history.
+  const [privateMode, setPrivateMode] = useState(false);
   const [threadAddress, setThreadAddress] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -282,7 +300,7 @@ export default function Home() {
       const res = await fetch("/api/diligence", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ address: trimmed, force }),
+        body: JSON.stringify({ address: trimmed, force, private: privateMode }),
         signal: controller.signal,
       });
       const data = await res.json();
@@ -290,7 +308,8 @@ export default function Home() {
       const r = data as ScanResult;
       setResult(r);
       setActiveScanId(r.scanId);
-      rememberInHistory(r);
+      // Private scans never enter the (public) history sidebar.
+      if (!r.isPrivate) rememberInHistory(r);
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       setError(e instanceof Error ? e.message : "Scan failed");
@@ -533,6 +552,14 @@ export default function Home() {
               {result && t && !loading && (
                 <div className="msg msg-assistant">
                   <div className="assistant-body report">
+                    {result.isPrivate && (
+                      <div className="cache-banner">
+                        <span>
+                          Private scan — stored for audit verification, but not
+                          shown in the public history.
+                        </span>
+                      </div>
+                    )}
                     {result.source !== "live" && (
                       <div className="cache-banner">
                         <span>
@@ -757,6 +784,20 @@ export default function Home() {
               analyze(addr);
             }}
           >
+            <button
+              type="button"
+              className={`private-toggle ${privateMode ? "on" : ""}`}
+              aria-pressed={privateMode}
+              title={
+                privateMode
+                  ? "Private mode on — this scan will not appear in the public history"
+                  : "Private mode off — turn on to keep this scan out of the public history"
+              }
+              onClick={() => setPrivateMode((p) => !p)}
+            >
+              <LockIcon />
+              <span>Private</span>
+            </button>
             <input
               ref={inputRef}
               value={input}
@@ -787,8 +828,9 @@ export default function Home() {
             )}
           </form>
           <p className="composer-note">
-            SolTrack can make mistakes. Every figure links to its CoinGecko or
-            Solana source — check the citations before you trade.
+            {privateMode
+              ? "Private mode: this scan is stored for audit verification but will not appear in the public history."
+              : "SolTrack can make mistakes. Every figure links to its CoinGecko or Solana source — check the citations before you trade."}
           </p>
         </div>
       </div>

@@ -447,10 +447,34 @@ th { color: var(--muted); font-weight: 600; }
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 999px;
-  padding: 6px 6px 6px 20px;
+  padding: 6px;
 }
 
 .composer:focus-within { border-color: #5a5a5a; }
+
+.private-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  height: 38px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.private-toggle:hover { color: var(--text); }
+
+.private-toggle.on {
+  background: #fff;
+  border-color: #fff;
+  color: #171717;
+  font-weight: 600;
+}
 
 .composer input {
   flex: 1;

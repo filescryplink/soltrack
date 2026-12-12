@@ -55,6 +55,7 @@ function resultFromStored(
     tokenAddress: stored.token_address,
     createdAt: stored.created_at,
     source,
+    isPrivate: stored.is_private === 1,
     cacheAgeSec:
       source === "live" ? 0 : Math.max(0, Math.round(ageMs / 1000)),
     token: storedToken.data?.attributes ?? null,
@@ -155,7 +156,7 @@ async function handleGet(req: Request) {
 }
 
 export async function POST(req: Request) {
-  let body: { address?: unknown; force?: unknown } = {};
+  let body: { address?: unknown; force?: unknown; private?: unknown } = {};
   try {
     body = await req.json();
   } catch {
@@ -169,32 +170,40 @@ export async function POST(req: Request) {
     );
   }
   const force = body.force === true;
+  // Private scan: stored (encrypted at rest when a key is set) but excluded
+  // from the public history and never used as cache for other visitors.
+  const isPrivate = body.private === true;
 
-  const existing = inFlight.get(address);
+  // Dedupe key includes privacy: a private request must not join a public
+  // run (its scan would land in the public history), and vice versa.
+  const dedupeKey = `${address}|${isPrivate ? "private" : "public"}`;
+  const existing = inFlight.get(dedupeKey);
   if (existing) {
     const { status, body: resultBody } = await existing;
     return NextResponse.json(resultBody, { status });
   }
-  const run = runScan(address, force);
-  inFlight.set(address, run);
+  const run = runScan(address, force, isPrivate);
+  inFlight.set(dedupeKey, run);
   try {
     const { status, body: resultBody } = await run;
     return NextResponse.json(resultBody, { status });
   } finally {
-    inFlight.delete(address);
+    inFlight.delete(dedupeKey);
   }
 }
 
 async function runScan(
   address: string,
   force: boolean,
+  isPrivate: boolean,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   try {
     await initDb();
 
     // Recent-scan cache: same token scanned moments ago → serve the stored
-    // memo, clearly labelled with its original timestamp.
-    if (!force) {
+    // memo, clearly labelled with its original timestamp. Private scans
+    // always run live so the record is the requester's own.
+    if (!force && !isPrivate) {
       const latest = await getLatestScanForToken(address);
       if (
         latest?.memo_json &&
@@ -307,6 +316,7 @@ async function runScan(
       fingerprint,
       symbol: token.value.data?.attributes?.symbol ?? null,
       name: token.value.data?.attributes?.name ?? null,
+      isPrivate,
     });
 
     // 3. Read the stored row back and compose the memo from stored data only.

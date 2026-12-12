@@ -12,6 +12,11 @@
 // read. Legacy plaintext rows stay readable. The symbol/name/verdict
 // summary columns stay plaintext by design — they are public token facts,
 // and the history sidebar reads them without touching the payloads.
+//
+// Private scans: a scan saved with is_private = 1 is excluded from the
+// public history list and never serves as the recent-scan cache for other
+// visitors. It stays reachable by its scan ID (link-only), so the audit
+// fingerprint can still be verified by whoever ran it.
 import { createClient, type Client } from "@libsql/client";
 import fs from "node:fs";
 import path from "node:path";
@@ -64,7 +69,8 @@ async function doInitDb(): Promise<void> {
     fingerprint TEXT,
     symbol TEXT,
     name TEXT,
-    verdict TEXT
+    verdict TEXT,
+    is_private INTEGER NOT NULL DEFAULT 0
   )`);
   // Migrations for databases created before these columns existed.
   const cols = await db.execute(`PRAGMA table_info(scans)`);
@@ -75,6 +81,11 @@ async function doInitDb(): Promise<void> {
     if (!existing.has(column)) {
       await db.execute(`ALTER TABLE scans ADD COLUMN ${column} TEXT`);
     }
+  }
+  if (!existing.has("is_private")) {
+    await db.execute(
+      `ALTER TABLE scans ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0`,
+    );
   }
   // History sidebar + recent-scan cache lookups.
   await db.execute(
@@ -109,11 +120,12 @@ export async function saveScan(input: {
   fingerprint: string | null;
   symbol: string | null;
   name: string | null;
+  isPrivate?: boolean;
 }): Promise<number> {
   const db = getDb();
   const res = await db.execute({
-    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name, is_private)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.tokenAddress,
       new Date().toISOString(),
@@ -123,6 +135,7 @@ export async function saveScan(input: {
       input.fingerprint,
       input.symbol,
       input.name,
+      input.isPrivate ? 1 : 0,
     ],
   });
   return Number(res.lastInsertRowid);
@@ -140,10 +153,11 @@ export interface StoredScan {
   symbol: string | null;
   name: string | null;
   verdict: string | null;
+  is_private: number;
 }
 
 const SCAN_COLUMNS =
-  "id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint, symbol, name, verdict";
+  "id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint, symbol, name, verdict, is_private";
 
 /** Decrypt the payload columns of a stored row in place. */
 function decryptRow(row: StoredScan): StoredScan {
@@ -190,13 +204,14 @@ export interface ScanSummary {
 /**
  * History sidebar list. Reads only the plaintext summary columns, so the
  * large (possibly encrypted) payload columns never leave the database.
+ * Private scans are excluded — they never appear in the public history.
  */
 export async function listRecentScans(limit = 50): Promise<ScanSummary[]> {
   const db = getDb();
   const res = await db.execute({
     sql: `SELECT id, token_address, created_at, symbol, name, verdict
           FROM scans
-          WHERE memo_json IS NOT NULL
+          WHERE memo_json IS NOT NULL AND is_private = 0
           ORDER BY id DESC
           LIMIT ?`,
     args: [limit],
@@ -204,7 +219,10 @@ export async function listRecentScans(limit = 50): Promise<ScanSummary[]> {
   return res.rows as unknown as ScanSummary[];
 }
 
-/** Latest completed scan for a token (for the recent-scan cache), or null. */
+/**
+ * Latest completed public scan for a token (for the recent-scan cache),
+ * or null. Private scans never serve as cache for other visitors.
+ */
 export async function getLatestScanForToken(
   tokenAddress: string,
 ): Promise<StoredScan | null> {
@@ -212,7 +230,7 @@ export async function getLatestScanForToken(
   const res = await db.execute({
     sql: `SELECT ${SCAN_COLUMNS}
           FROM scans
-          WHERE token_address = ? AND memo_json IS NOT NULL
+          WHERE token_address = ? AND memo_json IS NOT NULL AND is_private = 0
           ORDER BY id DESC
           LIMIT 1`,
     args: [tokenAddress],
