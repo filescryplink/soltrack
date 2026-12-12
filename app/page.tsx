@@ -293,6 +293,9 @@ export default function Home() {
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // Set when opening a scan from History: scroll to the top of the memo
+  // instead of the usual scroll-to-bottom for a fresh scan.
+  const scrollToTopRef = useRef(false);
 
   // History is fetched once on load, then kept in sync locally after each
   // scan — no polling.
@@ -318,7 +321,13 @@ export default function Home() {
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (scrollToTopRef.current) {
+      el.scrollTop = 0;
+      if (result) scrollToTopRef.current = false;
+      return;
+    }
+    el.scrollTop = el.scrollHeight;
   }, [threadAddress, loading, result, error]);
 
   function closeSidebarOnMobile() {
@@ -467,6 +476,7 @@ export default function Home() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    scrollToTopRef.current = true;
     setThreadAddress(item.tokenAddress);
     setActiveScanId(item.id);
     setLoading(true);
@@ -559,6 +569,7 @@ export default function Home() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    scrollToTopRef.current = true;
     setThreadAddress(item.tokenAddress);
     setActiveScanId(item.id);
     setLoading(true);
