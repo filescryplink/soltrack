@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
-import { getToken, getTokenPools } from "@/lib/coingecko";
+import { getToken, getTokenInfo, getTokenPools, getTopHolders } from "@/lib/coingecko";
 import {
   getMintAuthorities,
   getTokenLargestAccounts,
   getTokenSupply,
+  type LargestAccount,
 } from "@/lib/solana";
 import { getScan, initDb, saveScan, saveScanMemo } from "@/lib/store";
 import { composeMemo, crossCheckMemo } from "@/lib/memo";
@@ -61,13 +62,16 @@ export async function POST(req: Request) {
   }
 
   try {
-    const [token, pools, largest, supply, mint] = await Promise.allSettled([
-      getToken(address),
-      getTokenPools(address),
-      getTokenLargestAccounts(address),
-      getTokenSupply(address),
-      getMintAuthorities(address),
-    ]);
+    const [token, pools, largest, supply, mint, topHolders, tokenInfo] =
+      await Promise.allSettled([
+        getToken(address),
+        getTokenPools(address),
+        getTokenLargestAccounts(address),
+        getTokenSupply(address),
+        getMintAuthorities(address),
+        getTopHolders(address, 40),
+        getTokenInfo(address),
+      ]);
 
     if (token.status === "rejected") {
       const status = (token.reason as { status?: number } | null)?.status;
@@ -84,16 +88,61 @@ export async function POST(req: Request) {
     }
 
     const poolsData = pools.status === "fulfilled" ? pools.value : { data: [] };
-    const largestData =
-      largest.status === "fulfilled" ? largest.value.value : [];
     const supplyData =
       supply.status === "fulfilled" ? supply.value.value : null;
     const mintData = mint.status === "fulfilled" ? mint.value : null;
 
+    // FIX 1: holder source priority — Solana RPC first; CoinGecko
+    // top_holders when RPC is rate-limited/empty (public RPC disables
+    // getTokenLargestAccounts); empty when neither source has data.
+    const rpcAccounts =
+      largest.status === "fulfilled" ? largest.value.value : [];
+    const cgHolders =
+      topHolders.status === "fulfilled"
+        ? (topHolders.value.data?.attributes?.holders ?? [])
+        : [];
+    const infoAttrs =
+      tokenInfo.status === "fulfilled"
+        ? (tokenInfo.value.data?.attributes ?? null)
+        : null;
+    let holderSource: "solana-rpc" | "coingecko" | "none" = "none";
+    let largestAccounts: LargestAccount[] = [];
+    if (rpcAccounts.length > 0) {
+      holderSource = "solana-rpc";
+      largestAccounts = rpcAccounts;
+    } else if (cgHolders.length > 0) {
+      holderSource = "coingecko";
+      const decimals =
+        token.value.data?.attributes?.decimals ?? supplyData?.decimals ?? 0;
+      largestAccounts = cgHolders
+        .filter((h) => h.address)
+        .map((h) => {
+          const parsed =
+            h.amount !== undefined ? parseFloat(h.amount) : NaN;
+          return {
+            address: h.address as string,
+            amount: h.amount ?? "0",
+            decimals,
+            uiAmount: Number.isFinite(parsed) ? parsed : null,
+            uiAmountString: h.amount ?? "0",
+          };
+        });
+    }
+    const holderCount = infoAttrs?.holders?.count ?? null;
+
     const solanaData = {
-      largestAccounts: largestData,
+      largestAccounts,
       supply: supplyData,
       mintAccount: mintData,
+      // Raw CoinGecko holder payloads, stored inside the existing `solana`
+      // object so the fingerprint schema ({coingeckoToken, coingeckoPools,
+      // solana}) is unchanged and old scans still verify.
+      coingeckoTopHolders:
+        topHolders.status === "fulfilled" ? topHolders.value : null,
+      coingeckoTokenInfo:
+        tokenInfo.status === "fulfilled" ? tokenInfo.value : null,
+      holderSource,
+      holderCount,
     };
 
     // 1. Compute the audit fingerprint over the exact raw payloads.
@@ -123,6 +172,9 @@ export async function POST(req: Request) {
     const storedSupply = storedSolana.supply ?? null;
     const storedMint = storedSolana.mintAccount ?? null;
     const storedFingerprint = stored.fingerprint ?? null;
+    const storedHolderSource =
+      storedSolana.holderSource ?? "none";
+    const storedHolderCount = storedSolana.holderCount ?? null;
 
     const memo = composeMemo({
       tokenAddress: address,
@@ -133,6 +185,8 @@ export async function POST(req: Request) {
       mintAuthorities: storedMint,
       fingerprint: storedFingerprint,
       scanId,
+      holderSource: storedHolderSource,
+      holderCount: storedHolderCount,
     });
 
     // 4. Cross-check every number against the stored data; abort on mismatch.
@@ -144,6 +198,7 @@ export async function POST(req: Request) {
       storedSupply,
       storedMint,
       storedFingerprint,
+      storedHolderCount,
     );
     if (!ok) {
       return NextResponse.json(
@@ -164,6 +219,12 @@ export async function POST(req: Request) {
       largestAccounts: storedAccounts,
       supply: storedSupply,
       mintAuthorities: storedMint,
+      holderSource: storedHolderSource,
+      holderCount: storedHolderCount,
+      // FIX 3/4: computed values (sum of pool reserves; 24h change with
+      // pool fallback) — the UI must use these, not the raw token fields.
+      liquidityUsd: memo.liquidityUsd,
+      change24h: memo.change24h,
       fingerprint: storedFingerprint,
       memo,
     });

@@ -62,6 +62,12 @@ interface ScanResult {
   largestAccounts: { address: string; uiAmountString: string }[];
   supply: { uiAmountString: string } | null;
   mintAuthorities: MintAuthorities | null;
+  holderSource?: "solana-rpc" | "coingecko" | "none";
+  holderCount?: number | null;
+  /** Computed total liquidity = sum of reserve_in_usd across all pools. */
+  liquidityUsd?: number | null;
+  /** Computed 24h change (token level, else max-reserve pool). */
+  change24h?: number | null;
   fingerprint: string | null;
   memo: Memo;
 }
@@ -81,6 +87,10 @@ function fmtUsd(v: string | undefined): string {
   if (v === undefined || v === "") return "n/a";
   const n = Number(v);
   if (!Number.isFinite(n)) return "n/a";
+  return fmtUsdNum(n);
+}
+
+function fmtUsdNum(n: number): string {
   if (n >= 1_000_000_000) return `$${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
@@ -152,9 +162,19 @@ export default function Home() {
   }
 
   const t = result?.token;
-  const change24h = t?.price_change_percentage?.h24
-    ? Number(t.price_change_percentage.h24)
-    : null;
+  // FIX 4: use the computed 24h change (token level, else max-reserve
+  // pool); fall back to the raw token field only if it is absent.
+  const change24h =
+    result?.change24h !== undefined && result?.change24h !== null
+      ? result.change24h
+      : t?.price_change_percentage?.h24
+        ? Number(t.price_change_percentage.h24)
+        : null;
+  // FIX 3: use the computed total liquidity (sum of pool reserves).
+  const liquidityUsd =
+    result?.liquidityUsd !== undefined && result?.liquidityUsd !== null
+      ? result.liquidityUsd
+      : null;
   const top10Share =
     result && result.supply
       ? (result.largestAccounts
@@ -263,7 +283,11 @@ export default function Home() {
             </div>
             <div className="stat">
               <span>Liquidity</span>
-              <strong>{fmtUsd(t.total_reserve_in_usd)}</strong>
+              <strong>
+                {liquidityUsd !== null
+                  ? fmtUsdNum(liquidityUsd)
+                  : fmtUsd(t.total_reserve_in_usd)}
+              </strong>
             </div>
             <div className="stat">
               <span>24h volume</span>

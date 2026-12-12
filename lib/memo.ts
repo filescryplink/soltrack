@@ -39,6 +39,20 @@ export interface Memo {
   giniTop20: number | null;
   /** Top 20 holders' share of total supply in percent. */
   top20Share: number | null;
+  /** Number of holders the concentration stats were computed over (<= 20). */
+  holderN: number;
+  /** Gini coefficient across the top holderN holders. */
+  giniTopN: number | null;
+  /** Top holderN holders' share of total supply in percent. */
+  topNShare: number | null;
+  /** Total holder count from the CoinGecko info endpoint (null when unknown). */
+  holderCount: number | null;
+  /** Where the holder list came from. */
+  holderSource: "solana-rpc" | "coingecko" | "none";
+  /** Total liquidity in USD = sum of reserve_in_usd across all pools. */
+  liquidityUsd: number | null;
+  /** 24h price change in percent (token level, else max-reserve pool). */
+  change24h: number | null;
 }
 
 export interface MemoInput {
@@ -50,6 +64,53 @@ export interface MemoInput {
   mintAuthorities: MintAuthorities | null;
   fingerprint: string | null;
   scanId: number | null;
+  holderSource?: "solana-rpc" | "coingecko" | "none";
+  holderCount?: number | null;
+}
+
+/**
+ * The System Program address (32 zero bytes). A mint/freeze authority set
+ * to this address has no private key, so it can never sign — it is
+ * effectively revoked (mint) / never set (freeze).
+ */
+export const SYSTEM_PROGRAM = "11111111111111111111111111111111";
+
+/** True when an authority is effectively absent: null, or the System Program. */
+export function isAuthorityAbsent(authority: string | null): boolean {
+  return authority === null || authority === SYSTEM_PROGRAM;
+}
+
+/** Pool with the largest reserve_in_usd (null when no pool reports a reserve). */
+export function largestReservePool(poolList: CgPool[]): CgPool | null {
+  let best: CgPool | null = null;
+  let bestReserve = -1;
+  for (const p of poolList) {
+    const r = num(p.attributes?.reserve_in_usd);
+    if (r !== null && r > bestReserve) {
+      bestReserve = r;
+      best = p;
+    }
+  }
+  return best;
+}
+
+/**
+ * Total liquidity = sum of reserve_in_usd across ALL pools returned.
+ * Null when no pool reports a reserve. The token-level
+ * total_reserve_in_usd field is ignored: it is inconsistent with the pools
+ * list (it under-reports for some tokens).
+ */
+export function totalLiquidityUsd(poolList: CgPool[]): number | null {
+  let sum = 0;
+  let any = false;
+  for (const p of poolList) {
+    const r = num(p.attributes?.reserve_in_usd);
+    if (r !== null) {
+      sum += r;
+      any = true;
+    }
+  }
+  return any ? sum : null;
 }
 
 /** Gini coefficient (0 = perfectly even, 1 = one holder owns everything). */
@@ -98,10 +159,14 @@ export function composeMemo(input: MemoInput): Memo {
     mintAuthorities,
     fingerprint,
     scanId,
+    holderSource = "none",
+    holderCount = null,
   } = input;
   const attr = token.data?.attributes ?? {};
   const poolList: CgPool[] = pools.data ?? [];
-  const topPool = poolList[0]?.attributes;
+  // Largest pool = max reserve_in_usd, never assumed to be poolList[0].
+  const topPoolObj = largestReservePool(poolList);
+  const topPool = topPoolObj?.attributes;
 
   const coinId = attr.coingecko_coin_id;
   const cgTokenUrl = coinId
@@ -115,22 +180,34 @@ export function composeMemo(input: MemoInput): Memo {
   const cgCite: Citation = { label: "CoinGecko", url: cgTokenUrl };
   const poolCite: Citation = { label: "GeckoTerminal", url: topPoolUrl };
   const solscanCite: Citation = { label: "Solscan", url: solscanUrl };
+  // Holder lines cite the source the holder list actually came from.
+  const holderCite: Citation =
+    holderSource === "coingecko" ? cgCite : solscanCite;
 
   const price = num(attr.price_usd);
   const marketCap = num(attr.market_cap_usd);
   const fdv = num(attr.fdv_usd);
-  const liquidity = num(attr.total_reserve_in_usd);
+  // FIX 3: total liquidity = sum of reserve_in_usd across all pools.
+  const liquidity = totalLiquidityUsd(poolList);
   const volume24h = num(attr.volume_usd?.h24);
-  const change24h = num(attr.price_change_percentage?.h24);
+  // FIX 4: 24h change falls back to the max-reserve pool when the token
+  // level has no price_change_percentage (the token endpoint omits it).
+  const changeFromPool = num(attr.price_change_percentage?.h24) === null;
+  const change24h =
+    num(attr.price_change_percentage?.h24) ??
+    num(topPool?.price_change_percentage?.h24);
   const topPoolReserve = num(topPool?.reserve_in_usd);
   const topPoolVolume24h = num(topPool?.volume_usd?.h24);
   const totalSupply = supply ? num(supply.uiAmountString) : null;
 
   // Holder concentration from onchain data (stored, not estimated).
+  // Computed over the holders actually available: top N where
+  // N = min(20, available) — never claim 20 when only 10 exist.
+  const holderN = Math.min(20, largestAccounts.length);
   let top10Share: number | null = null;
   let largestShare: number | null = null;
-  let top20Share: number | null = null;
-  let giniTop20: number | null = null;
+  let topNShare: number | null = null;
+  let giniTopN: number | null = null;
   if (totalSupply && totalSupply > 0 && largestAccounts.length > 0) {
     const top10 = largestAccounts.slice(0, 10);
     const top10Sum = top10.reduce(
@@ -140,16 +217,19 @@ export function composeMemo(input: MemoInput): Memo {
     top10Share = (top10Sum / totalSupply) * 100;
     const largest = num(largestAccounts[0]?.uiAmountString);
     largestShare = largest !== null ? (largest / totalSupply) * 100 : null;
-    const top20Sum = largestAccounts
-      .slice(0, 20)
+    const topNSum = largestAccounts
+      .slice(0, holderN)
       .reduce((s, a) => s + (num(a.uiAmountString) ?? 0), 0);
-    top20Share = (top20Sum / totalSupply) * 100;
-    giniTop20 = giniCoefficient(
+    topNShare = (topNSum / totalSupply) * 100;
+    giniTopN = giniCoefficient(
       largestAccounts
-        .slice(0, 20)
+        .slice(0, holderN)
         .map((a) => num(a.uiAmountString) ?? 0),
     );
   }
+  // Legacy top-20 fields only carry a value when 20 holders were available.
+  const top20Share = holderN === 20 ? topNShare : null;
+  const giniTop20 = holderN === 20 ? giniTopN : null;
 
   const name = attr.name ?? "Unknown token";
   const symbol = attr.symbol ?? "?";
@@ -157,14 +237,19 @@ export function composeMemo(input: MemoInput): Memo {
   const lines: MemoLine[] = [
     {
       text: `${name} (${symbol}) trades at ${price !== null ? `$${price.toFixed(6)}` : "n/a"} per token, with a 24h change of ${fmtPct(change24h)}.`,
-      citations: [cgCite],
+      citations: changeFromPool && change24h !== null ? [cgCite, poolCite] : [cgCite],
     },
     {
       text: `Market cap is ${fmtUsd(marketCap)} and fully diluted valuation is ${fmtUsd(fdv)}.`,
       citations: [cgCite],
     },
     {
-      text: `Total liquidity across pools is ${fmtUsd(liquidity)}; the largest pool holds ${fmtUsd(topPoolReserve)} in reserve.`,
+      text:
+        poolList.length === 0
+          ? `No liquidity pools were found, so total liquidity could not be determined.`
+          : liquidity !== null && topPoolReserve !== null
+            ? `Total liquidity across pools is ${fmtUsd(liquidity)} (${poolList.length} pool${poolList.length > 1 ? "s" : ""}); the largest pool holds ${fmtUsd(topPoolReserve)} in reserve.`
+            : `Liquidity pools were found, but reserve data was not available.`,
       citations: [cgCite, poolCite],
     },
     {
@@ -175,23 +260,25 @@ export function composeMemo(input: MemoInput): Memo {
       text:
         totalSupply !== null
           ? largestAccounts.length > 0
-            ? `Total supply is ${fmtNum(totalSupply)} tokens. The top 10 holders own ${top10Share !== null ? `${top10Share.toFixed(1)}%` : "n/a"} of supply; the single largest holder owns ${largestShare !== null ? `${largestShare.toFixed(1)}%` : "n/a"}.`
+            ? `Total supply is ${fmtNum(totalSupply)} tokens${holderCount !== null ? ` across ${fmtNum(holderCount)} holders` : ""}. The top 10 holders own ${top10Share !== null ? `${top10Share.toFixed(1)}%` : "n/a"} of supply; the single largest holder owns ${largestShare !== null ? `${largestShare.toFixed(1)}%` : "n/a"}.`
             : `Total supply is ${fmtNum(totalSupply)} tokens. Onchain holder data was temporarily unavailable (Solana RPC rate-limited), so holder concentration could not be checked.`
           : `Onchain supply data was not available for this token.`,
-      citations: [solscanCite],
+      citations: [holderCite],
     },
     {
       text:
         poolList.length > 0
-          ? `${poolList.length} liquidity pool${poolList.length > 1 ? "s" : ""} found; the largest is ${topPool?.name ?? "unnamed"} on ${poolList[0]?.relationships?.dex?.data?.id ?? "an unknown DEX"}.`
+          ? `${poolList.length} liquidity pool${poolList.length > 1 ? "s" : ""} found; the largest is ${topPool?.name ?? "unnamed"} on ${topPoolObj?.relationships?.dex?.data?.id ?? "an unknown DEX"}.`
           : `No liquidity pools were found for this token.`,
       citations: [poolCite],
     },
     {
       text:
         mintAuthorities?.available
-          ? mintAuthorities.mintAuthority === null
-            ? `Mint authority: revoked — no one can mint new tokens. Verified from the mint account bytes on Solana RPC${mintAuthorities.slot !== null ? ` (slot #${mintAuthorities.slot})` : ""}.`
+          ? isAuthorityAbsent(mintAuthorities.mintAuthority)
+            ? mintAuthorities.mintAuthority === SYSTEM_PROGRAM
+              ? `Mint authority: revoked — the mint authority is the System Program address (${SYSTEM_PROGRAM}), which has no private key, so nobody can mint new tokens. Verified from the mint account bytes on Solana RPC${mintAuthorities.slot !== null ? ` (slot #${mintAuthorities.slot})` : ""}.`
+              : `Mint authority: revoked — no one can mint new tokens. Verified from the mint account bytes on Solana RPC${mintAuthorities.slot !== null ? ` (slot #${mintAuthorities.slot})` : ""}.`
             : `Mint authority: still set to ${mintAuthorities.mintAuthority} — the mint owner can create new tokens at will.`
           : `Mint authority: could not be checked — the mint account data was unavailable.`,
       citations: [solscanCite],
@@ -199,8 +286,10 @@ export function composeMemo(input: MemoInput): Memo {
     {
       text:
         mintAuthorities?.available
-          ? mintAuthorities.freezeAuthority === null
-            ? `Freeze authority: none set — token accounts cannot be frozen.`
+          ? isAuthorityAbsent(mintAuthorities.freezeAuthority)
+            ? mintAuthorities.freezeAuthority === SYSTEM_PROGRAM
+              ? `Freeze authority: none set — the freeze authority is the System Program address (${SYSTEM_PROGRAM}), which has no private key, so token accounts cannot be frozen.`
+              : `Freeze authority: none set — token accounts cannot be frozen.`
             : `Freeze authority: set to ${mintAuthorities.freezeAuthority} — that authority can freeze any token account.`
           : `Freeze authority: could not be checked — the mint account data was unavailable.`,
       citations: [solscanCite],
@@ -208,11 +297,11 @@ export function composeMemo(input: MemoInput): Memo {
     {
       text:
         largestAccounts.length > 0
-          ? giniTop20 !== null && top20Share !== null
-            ? `Top 20 holders own ${top20Share.toFixed(1)}% of supply. Gini coefficient across the top 20 holders is ${giniTop20.toFixed(2)} (0 = perfectly even, 1 = one holder owns everything).`
+          ? giniTopN !== null && topNShare !== null
+            ? `Top ${holderN} holders own ${topNShare.toFixed(1)}% of supply. Gini coefficient across the top ${holderN} holders is ${giniTopN.toFixed(2)} (0 = perfectly even, 1 = one holder owns everything).`
             : `Holder concentration beyond the top 10 could not be computed from the available data.`
           : `Gini coefficient and top-20 share could not be computed — onchain holder data was temporarily unavailable.`,
-      citations: [solscanCite],
+      citations: [holderCite],
     },
     {
       text:
@@ -291,7 +380,11 @@ export function composeMemo(input: MemoInput): Memo {
       citations: [poolCite],
     });
   }
-  if (mintAuthorities?.available && mintAuthorities.mintAuthority !== null) {
+  if (
+    mintAuthorities?.available &&
+    mintAuthorities.mintAuthority !== null &&
+    mintAuthorities.mintAuthority !== SYSTEM_PROGRAM
+  ) {
     flags.push({
       level: "high",
       text: `Mint authority is still set — the mint owner can create new tokens at will, diluting holders.`,
@@ -300,7 +393,8 @@ export function composeMemo(input: MemoInput): Memo {
   }
   if (
     mintAuthorities?.available &&
-    mintAuthorities.freezeAuthority !== null
+    mintAuthorities.freezeAuthority !== null &&
+    mintAuthorities.freezeAuthority !== SYSTEM_PROGRAM
   ) {
     flags.push({
       level: "caution",
@@ -308,11 +402,11 @@ export function composeMemo(input: MemoInput): Memo {
       citations: [solscanCite],
     });
   }
-  if (giniTop20 !== null && giniTop20 > 0.7) {
+  if (giniTopN !== null && giniTopN > 0.7) {
     flags.push({
       level: "caution",
-      text: `Very uneven holder distribution — Gini coefficient across the top 20 holders is ${giniTop20.toFixed(2)}.`,
-      citations: [solscanCite],
+      text: `Very uneven holder distribution — Gini coefficient across the top ${holderN} holders is ${giniTopN.toFixed(2)}.`,
+      citations: [holderCite],
     });
   }
   if (flags.length === 0) {
@@ -334,7 +428,22 @@ export function composeMemo(input: MemoInput): Memo {
         ? `${cautionCount} caution flag${cautionCount > 1 ? "s" : ""} found — worth a closer look before any decision.`
         : `No major red flags in the checked data.`;
 
-  return { verdict, verdictSummary, lines, flags, fingerprint, giniTop20, top20Share };
+  return {
+    verdict,
+    verdictSummary,
+    lines,
+    flags,
+    fingerprint,
+    giniTop20,
+    top20Share,
+    holderN,
+    giniTopN,
+    topNShare,
+    holderCount,
+    holderSource,
+    liquidityUsd: liquidity,
+    change24h,
+  };
 }
 
 /**
@@ -349,14 +458,37 @@ export function crossCheckMemo(
   supply: TokenSupply | null,
   mintAuthorities: MintAuthorities | null = null,
   fingerprint: string | null = null,
+  holderCount: number | null = null,
 ): boolean {
   try {
     const attr = token.data?.attributes ?? {};
+    const poolList: CgPool[] = pools.data ?? [];
+    const topPool = largestReservePool(poolList);
     // The memo's price line must contain the stored price.
     const price = num(attr.price_usd);
     if (price !== null) {
       const expected = `$${price.toFixed(6)}`;
       if (!memo.lines[0].text.includes(expected)) return false;
+    }
+    // FIX 4: the 24h change on the price line must match the fallback chain
+    // (token level, else max-reserve pool).
+    const change24h =
+      num(attr.price_change_percentage?.h24) ??
+      num(topPool?.attributes?.price_change_percentage?.h24);
+    if (change24h !== null) {
+      if (!memo.lines[0].text.includes(fmtPct(change24h))) return false;
+    }
+    // FIX 3: the liquidity line must contain the formatted sum of all pool
+    // reserves (never the token-level total_reserve_in_usd).
+    const liquidity = totalLiquidityUsd(poolList);
+    const liquidityLine = memo.lines[2]?.text ?? "";
+    if (poolList.length === 0) {
+      if (!liquidityLine.includes("No liquidity pools")) return false;
+    } else if (liquidity !== null) {
+      if (!liquidityLine.includes(fmtUsd(liquidity))) return false;
+      const topReserve = num(topPool?.attributes?.reserve_in_usd);
+      if (topReserve !== null && !liquidityLine.includes(fmtUsd(topReserve)))
+        return false;
     }
     // The supply line must contain the stored total supply.
     const totalSupply = supply ? num(supply.uiAmountString) : null;
@@ -364,7 +496,6 @@ export function crossCheckMemo(
       if (!memo.lines[4].text.includes(fmtNum(totalSupply))) return false;
     }
     // Pool count must match the stored pool list.
-    const poolList: CgPool[] = pools.data ?? [];
     if (poolList.length > 0 && !memo.lines[5].text.includes(String(poolList.length)))
       return false;
     // Holder share must match the stored accounts.
@@ -379,14 +510,19 @@ export function crossCheckMemo(
         .reduce((s, a) => s + (num(a.uiAmountString) ?? 0), 0);
       const share = ((top10Sum / totalSupply) * 100).toFixed(1);
       if (!memo.lines[4].text.includes(`${share}%`)) return false;
+      // FIX 1: the total holder count (when known) must appear on the line.
+      if (holderCount !== null && !memo.lines[4].text.includes(fmtNum(holderCount)))
+        return false;
     }
     // Mint authority line must match the stored mint account.
+    // FIX 2: a System Program authority counts as revoked / none set.
     if (mintAuthorities) {
       const mintLine = memo.lines[6]?.text ?? "";
       if (mintAuthorities.available) {
-        if (mintAuthorities.mintAuthority === null) {
+        const mintAuth = mintAuthorities.mintAuthority;
+        if (mintAuth === null || mintAuth === SYSTEM_PROGRAM) {
           if (!mintLine.includes("revoked")) return false;
-        } else if (!mintLine.includes(mintAuthorities.mintAuthority)) {
+        } else if (!mintLine.includes(mintAuth)) {
           return false;
         }
       } else if (!mintLine.includes("could not be checked")) {
@@ -394,28 +530,31 @@ export function crossCheckMemo(
       }
       const freezeLine = memo.lines[7]?.text ?? "";
       if (mintAuthorities.available) {
-        if (mintAuthorities.freezeAuthority === null) {
+        const freezeAuth = mintAuthorities.freezeAuthority;
+        if (freezeAuth === null || freezeAuth === SYSTEM_PROGRAM) {
           if (!freezeLine.includes("none set")) return false;
-        } else if (!freezeLine.includes(mintAuthorities.freezeAuthority)) {
+        } else if (!freezeLine.includes(freezeAuth)) {
           return false;
         }
       } else if (!freezeLine.includes("could not be checked")) {
         return false;
       }
     }
-    // Gini / top-20 line must match the stored accounts.
+    // Gini / top-N line must match the stored accounts (N = min(20, available)).
     if (largestAccounts.length > 0 && totalSupply && totalSupply > 0) {
+      const holderN = Math.min(20, largestAccounts.length);
       const gini = giniCoefficient(
-        largestAccounts.slice(0, 20).map((a) => num(a.uiAmountString) ?? 0),
+        largestAccounts.slice(0, holderN).map((a) => num(a.uiAmountString) ?? 0),
       );
-      const top20Sum = largestAccounts
-        .slice(0, 20)
+      const topNSum = largestAccounts
+        .slice(0, holderN)
         .reduce((s, a) => s + (num(a.uiAmountString) ?? 0), 0);
-      const top20 = ((top20Sum / totalSupply) * 100).toFixed(1);
+      const topN = ((topNSum / totalSupply) * 100).toFixed(1);
       const giniLine = memo.lines[8]?.text ?? "";
       if (gini !== null) {
+        if (!giniLine.includes(`Top ${holderN} holders own`)) return false;
         if (!giniLine.includes(gini.toFixed(2))) return false;
-        if (!giniLine.includes(`${top20}%`)) return false;
+        if (!giniLine.includes(`${topN}%`)) return false;
       }
     } else if (
       largestAccounts.length === 0 &&

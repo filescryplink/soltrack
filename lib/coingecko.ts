@@ -75,6 +75,55 @@ export interface CgPoolsResponse {
   data?: CgPool[];
 }
 
+export interface CgHolder {
+  rank?: number;
+  address?: string;
+  label?: string;
+  /** Token balance as a UI-amount string (e.g. "1234.5"). */
+  amount?: string;
+  /** Share of total supply in percent, as a string. */
+  percentage?: string;
+  /** USD value of the holding, as a string. */
+  value?: string;
+}
+
+export interface CgTopHoldersResponse {
+  data?: {
+    id?: string;
+    type?: string;
+    attributes?: {
+      holders?: CgHolder[];
+      last_updated_at?: string;
+    };
+  };
+}
+
+export interface CgTokenInfoHolders {
+  count?: number;
+  distribution_percentage?: {
+    top_10?: number;
+    "11_20"?: number;
+    "21_40"?: number;
+    rest?: number;
+  };
+  last_updated?: string;
+}
+
+export interface CgTokenInfoAttributes {
+  holders?: CgTokenInfoHolders;
+  mint_authority?: string | null;
+  freeze_authority?: string | null;
+  is_honeypot?: boolean;
+}
+
+export interface CgTokenInfoResponse {
+  data?: {
+    id?: string;
+    type?: string;
+    attributes?: CgTokenInfoAttributes;
+  };
+}
+
 /** Token market data for a Solana token address (GeckoTerminal onchain API). */
 export async function getToken(address: string): Promise<CgTokenResponse> {
   return (await cgGet(
@@ -87,4 +136,26 @@ export async function getTokenPools(address: string): Promise<CgPoolsResponse> {
   return (await cgGet(
     `/onchain/networks/solana/tokens/${address}/pools`,
   )) as CgPoolsResponse;
+}
+
+/**
+ * Top holders for a Solana token address (GeckoTerminal onchain API).
+ * Default is 10 holders; up to 40 on Solana via ?holders=40.
+ */
+export async function getTopHolders(
+  address: string,
+  holders = 40,
+): Promise<CgTopHoldersResponse> {
+  return (await cgGet(
+    `/onchain/networks/solana/tokens/${address}/top_holders?holders=${holders}`,
+  )) as CgTopHoldersResponse;
+}
+
+/** Token info incl. holder count + distribution for a Solana token address. */
+export async function getTokenInfo(
+  address: string,
+): Promise<CgTokenInfoResponse> {
+  return (await cgGet(
+    `/onchain/networks/solana/tokens/${address}/info`,
+  )) as CgTokenInfoResponse;
 }
