@@ -13,7 +13,7 @@ to the source page it came from** — nothing is invented.
 ## Live demo
 
 - App: https://soltrack.kryex.xyz
-- Vercel deployment: *(deployment URL added after first deploy)*
+- Demo video (93s): https://youtu.be/hZe4j9HanEI
 
 ## How it works
 
@@ -227,8 +227,9 @@ nothing was edited or invented after the fetch.
 
 ## Screenshots
 
-- Home / report: `docs/screenshot-home.png`
-- Example scan (BONK): `docs/screenshot-bonk.png`
+![SolTrack home](docs/screenshot-home.png)
+
+![SolTrack BONK report with deep check](docs/screenshot-bonk.png)
 
 ## Tech
 
