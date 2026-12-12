@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -8,8 +8,18 @@ export const metadata: Metadata = {
   icons: {
     icon: "/favicon.svg",
     shortcut: "/favicon.ico",
-    apple: "/icon.png",
+    apple: "/icons/apple-touch-icon.png",
   },
+  // iOS "Add to Home Screen": standalone app with the SolTrack name.
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "SolTrack",
+  },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#171717",
 };
 
 export default function RootLayout({
