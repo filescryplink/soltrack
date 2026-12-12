@@ -1,8 +1,8 @@
 // Encryption at rest for stored scan payloads (AES-256-GCM).
 //
-// When DATA_ENCRYPTION_KEY is set (base64, exactly 32 bytes), the four
-// payload columns in the scans table (CoinGecko token/pools JSON, Solana
-// JSON, memo JSON) are stored encrypted. The stored value is
+// When DATA_ENCRYPTION_KEY is set (32 bytes, base64 or 64-char hex), the
+// four payload columns in the scans table (CoinGecko token/pools JSON,
+// Solana JSON, memo JSON) are stored encrypted. The stored value is
 // self-describing:
 //
 //   enc:v1:<base64(iv 12 bytes || ciphertext || auth tag 16 bytes)>
@@ -24,9 +24,11 @@ const TAG_BYTES = 16;
 let cachedKey: Buffer | null | undefined;
 
 /**
- * Parsed DATA_ENCRYPTION_KEY, or null when unset. A set-but-invalid key
- * (not base64, or not exactly 32 bytes) throws a clear error instead of
- * silently falling back to plaintext.
+ * Parsed DATA_ENCRYPTION_KEY, or null when unset. Accepts the 32-byte key
+ * as base64 (44 chars, e.g. `openssl rand -base64 32`) or as hex (64 chars,
+ * e.g. `openssl rand -hex 32`) — both are common ways to generate one. A
+ * set-but-invalid key throws a clear error instead of silently falling
+ * back to plaintext.
  */
 function getKey(): Buffer | null {
   if (cachedKey !== undefined) return cachedKey;
@@ -35,17 +37,23 @@ function getKey(): Buffer | null {
     cachedKey = null;
     return cachedKey;
   }
+  // Hex first: a 64-char hex string is also valid base64 (it would decode
+  // to 48 bytes), so it must be recognised as hex before the base64 path.
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+    cachedKey = Buffer.from(raw, "hex");
+    return cachedKey;
+  }
   // Buffer.from(..., "base64") silently ignores invalid characters, so
   // validate the shape first to catch typos instead of deriving a wrong key.
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw) || raw.length % 4 !== 0) {
     throw new Error(
-      "DATA_ENCRYPTION_KEY is set but is not valid base64. Generate one with: openssl rand -base64 32",
+      "DATA_ENCRYPTION_KEY is set but is neither base64 (32 bytes) nor hex (64 chars). Generate one with: openssl rand -base64 32",
     );
   }
   const key = Buffer.from(raw, "base64");
   if (key.length !== 32) {
     throw new Error(
-      `DATA_ENCRYPTION_KEY must decode to exactly 32 bytes for AES-256 (got ${key.length}). Generate one with: openssl rand -base64 32`,
+      `DATA_ENCRYPTION_KEY must decode to exactly 32 bytes for AES-256 (got ${key.length}). Generate one with: openssl rand -base64 32 (or openssl rand -hex 32)`,
     );
   }
   cachedKey = key;

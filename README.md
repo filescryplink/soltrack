@@ -84,7 +84,7 @@ npm start
 | `SOLANA_RPC_URL` | No | Solana JSON-RPC endpoint. Defaults to `https://api.mainnet-beta.solana.com` |
 | `TURSO_DATABASE_URL` | No | Turso database URL for storing raw scans |
 | `TURSO_AUTH_TOKEN` | No | Turso auth token (only with `TURSO_DATABASE_URL`) |
-| `DATA_ENCRYPTION_KEY` | No (recommended in production) | Base64 32-byte key for AES-256-GCM encryption of stored scan payloads. Generate with `openssl rand -base64 32` |
+| `DATA_ENCRYPTION_KEY` | No (recommended in production) | 32-byte key (base64 or 64-char hex) for AES-256-GCM encryption of stored scan payloads. Generate with `openssl rand -base64 32` or `openssl rand -hex 32` |
 
 When `TURSO_DATABASE_URL` is unset, SolTrack stores raw scans in a local SQLite
 file (`.data/soltrack.db`, `/tmp/soltrack.db` on Vercel), so judges can run the
