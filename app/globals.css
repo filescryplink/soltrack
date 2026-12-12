@@ -132,6 +132,16 @@ a { color: var(--link); }
   color: var(--faint);
 }
 
+.history-label-private {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lock-btn {
+  margin: 10px 6px 2px;
+}
+
 .history-list {
   flex: 1;
   overflow-y: auto;

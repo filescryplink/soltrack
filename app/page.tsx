@@ -558,52 +558,106 @@ export default function Home() {
           </button>
         </div>
 
-        <p className="history-label">History</p>
-        <nav className="history-list">
-          {history.length === 0 && !historyError && (
-            <p className="history-empty">
-              No scans yet. Paste a token address to run your first check.
-            </p>
-          )}
-          {historyError && (
-            <p className="history-empty">History could not be loaded.</p>
-          )}
-          {history.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`history-item ${item.id === activeScanId ? "active" : ""}`}
-              onClick={() => openHistory(item)}
-              title={`${item.name ?? ""} ${item.tokenAddress}`}
-            >
-              <span className="history-main">
-                <span className="history-title">
-                  {item.symbol ?? item.name ?? shortAddr(item.tokenAddress)}
-                  {item.name &&
-                  item.symbol &&
-                  item.name.toLowerCase() !== item.symbol.toLowerCase() ? (
-                    <span className="history-name"> · {item.name}</span>
-                  ) : null}
-                </span>
-                <span className="history-sub">
-                  {shortAddr(item.tokenAddress)} · {fmtDateTime(item.createdAt)}
-                </span>
-              </span>
-              <span
-                className={`verdict-dot dot-${item.verdict ?? "none"}`}
-                title={verdictLabel(item.verdict)}
-                aria-label={verdictLabel(item.verdict)}
-              />
-            </button>
-          ))}
-        </nav>
-
-        <div className="sidebar-footer">
-          <div className="reopen-private">
-            <p className="reopen-label">
+        {privateHistory === null ? (
+          <>
+            <p className="history-label">History</p>
+            <nav className="history-list">
+              {history.length === 0 && !historyError && (
+                <p className="history-empty">
+                  No scans yet. Paste a token address to run your first check.
+                </p>
+              )}
+              {historyError && (
+                <p className="history-empty">History could not be loaded.</p>
+              )}
+              {history.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`history-item ${item.id === activeScanId ? "active" : ""}`}
+                  onClick={() => openHistory(item)}
+                  title={`${item.name ?? ""} ${item.tokenAddress}`}
+                >
+                  <span className="history-main">
+                    <span className="history-title">
+                      {item.symbol ?? item.name ?? shortAddr(item.tokenAddress)}
+                      {item.name &&
+                      item.symbol &&
+                      item.name.toLowerCase() !== item.symbol.toLowerCase() ? (
+                        <span className="history-name"> · {item.name}</span>
+                      ) : null}
+                    </span>
+                    <span className="history-sub">
+                      {shortAddr(item.tokenAddress)} · {fmtDateTime(item.createdAt)}
+                    </span>
+                  </span>
+                  <span
+                    className={`verdict-dot dot-${item.verdict ?? "none"}`}
+                    title={verdictLabel(item.verdict)}
+                    aria-label={verdictLabel(item.verdict)}
+                  />
+                </button>
+              ))}
+            </nav>
+          </>
+        ) : (
+          <>
+            {/* Private history unlocked: it replaces the public history. */}
+            <p className="history-label history-label-private">
               <LockIcon /> Private history
             </p>
-            {privateHistory === null ? (
+            <nav className="history-list">
+              {privateHistory.length === 0 && (
+                <p className="history-empty">
+                  No private scans with this password yet. Turn on Private
+                  in the composer and run a scan.
+                </p>
+              )}
+              {privateHistory.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`history-item ${item.id === activeScanId ? "active" : ""}`}
+                  onClick={() => openPrivateHistoryItem(item)}
+                  title={`${item.name ?? ""} ${item.tokenAddress}`}
+                >
+                  <span className="history-main">
+                    <span className="history-title">
+                      {item.symbol ?? item.name ?? shortAddr(item.tokenAddress)}
+                      {item.name &&
+                      item.symbol &&
+                      item.name.toLowerCase() !== item.symbol.toLowerCase() ? (
+                        <span className="history-name"> · {item.name}</span>
+                      ) : null}
+                    </span>
+                    <span className="history-sub">
+                      {shortAddr(item.tokenAddress)} · {fmtDateTime(item.createdAt)}
+                    </span>
+                  </span>
+                  <span
+                    className={`verdict-dot dot-${item.verdict ?? "none"}`}
+                    title={verdictLabel(item.verdict)}
+                    aria-label={verdictLabel(item.verdict)}
+                  />
+                </button>
+              ))}
+            </nav>
+            <button
+              type="button"
+              className="reopen-btn lock-btn"
+              onClick={lockPrivateHistory}
+            >
+              Lock private history
+            </button>
+          </>
+        )}
+
+        <div className="sidebar-footer">
+          {privateHistory === null && (
+            <div className="reopen-private">
+              <p className="reopen-label">
+                <LockIcon /> Private history
+              </p>
               <form
                 className="reopen-form"
                 onSubmit={(e) => {
@@ -626,51 +680,8 @@ export default function Home() {
                   <p className="reopen-error">{privateHistoryError}</p>
                 )}
               </form>
-            ) : (
-              <>
-                {privateHistory.length === 0 && (
-                  <p className="history-empty">
-                    No private scans with this password yet.
-                  </p>
-                )}
-                {privateHistory.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`history-item ${item.id === activeScanId ? "active" : ""}`}
-                    onClick={() => openPrivateHistoryItem(item)}
-                    title={`${item.name ?? ""} ${item.tokenAddress}`}
-                  >
-                    <span className="history-main">
-                      <span className="history-title">
-                        {item.symbol ?? item.name ?? shortAddr(item.tokenAddress)}
-                        {item.name &&
-                        item.symbol &&
-                        item.name.toLowerCase() !== item.symbol.toLowerCase() ? (
-                          <span className="history-name"> · {item.name}</span>
-                        ) : null}
-                      </span>
-                      <span className="history-sub">
-                        {shortAddr(item.tokenAddress)} · {fmtDateTime(item.createdAt)}
-                      </span>
-                    </span>
-                    <span
-                      className={`verdict-dot dot-${item.verdict ?? "none"}`}
-                      title={verdictLabel(item.verdict)}
-                      aria-label={verdictLabel(item.verdict)}
-                    />
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="reopen-btn"
-                  onClick={lockPrivateHistory}
-                >
-                  Lock private history
-                </button>
-              </>
-            )}
-          </div>
+            </div>
+          )}
           <p>
             Long Tail hackathon · AI Agents track.
             <br />
