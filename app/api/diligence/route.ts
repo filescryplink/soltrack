@@ -84,6 +84,17 @@ function resultFromStored(
  *   fingerprint saved at scan time.
  */
 export async function GET(req: Request) {
+  try {
+    return await handleGet(req);
+  } catch (e) {
+    // e.g. encrypted payload read without DATA_ENCRYPTION_KEY, or an
+    // invalid key format — surface the clear message instead of a bare 500.
+    const msg = e instanceof Error ? e.message : "Request failed";
+    return NextResponse.json({ error: msg }, { status: 500 });
+  }
+}
+
+async function handleGet(req: Request) {
   const url = new URL(req.url);
   await initDb();
 
@@ -286,12 +297,16 @@ async function runScan(
     });
 
     // 2. Store the raw API responses FIRST (with the fingerprint).
+    // Payloads are encrypted at rest when DATA_ENCRYPTION_KEY is set;
+    // symbol/name stay plaintext summary columns for the history sidebar.
     const scanId = await saveScan({
       tokenAddress: address,
       coingeckoTokenJson: JSON.stringify(token.value),
       coingeckoPoolsJson: JSON.stringify(poolsData),
       solanaJson: JSON.stringify(solanaData),
       fingerprint,
+      symbol: token.value.data?.attributes?.symbol ?? null,
+      name: token.value.data?.attributes?.name ?? null,
     });
 
     // 3. Read the stored row back and compose the memo from stored data only.
@@ -340,7 +355,7 @@ async function runScan(
         },
       };
     }
-    await saveScanMemo(scanId, JSON.stringify(memo));
+    await saveScanMemo(scanId, JSON.stringify(memo), memo.verdict);
 
     return { status: 200, body: resultFromStored(stored, memo, "live") };
   } catch (e) {

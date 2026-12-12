@@ -84,6 +84,7 @@ npm start
 | `SOLANA_RPC_URL` | No | Solana JSON-RPC endpoint. Defaults to `https://api.mainnet-beta.solana.com` |
 | `TURSO_DATABASE_URL` | No | Turso database URL for storing raw scans |
 | `TURSO_AUTH_TOKEN` | No | Turso auth token (only with `TURSO_DATABASE_URL`) |
+| `DATA_ENCRYPTION_KEY` | No (recommended in production) | Base64 32-byte key for AES-256-GCM encryption of stored scan payloads. Generate with `openssl rand -base64 32` |
 
 When `TURSO_DATABASE_URL` is unset, SolTrack stores raw scans in a local SQLite
 file (`.data/soltrack.db`, `/tmp/soltrack.db` on Vercel), so judges can run the
@@ -102,8 +103,29 @@ TURSO_DATABASE_URL=<redacted> TURSO_AUTH_TOKEN=<redacted> node scripts/create-ta
 With no Turso variables set, the script creates the table in the local
 `.data/soltrack.db` instead. It prints the table schema as proof. The table
 stores one row per scan: token address, creation time, the raw CoinGecko
-token/pool responses, the raw Solana data, the composed memo and the audit
-fingerprint.
+token/pool responses, the raw Solana data, the composed memo, the audit
+fingerprint, and plaintext symbol/name/verdict summary columns for the
+history sidebar.
+
+### Encrypted storage at rest
+
+When `DATA_ENCRYPTION_KEY` is set, the four payload columns
+(`coingecko_token_json`, `coingecko_pools_json`, `solana_json`, `memo_json`)
+are stored encrypted with AES-256-GCM (Node's built-in `crypto`, fresh
+random IV per write, self-describing `enc:v1:` prefix) and decrypted
+transparently on read. The audit fingerprint is always computed over the
+plaintext, so verification works exactly the same.
+
+The `symbol`, `name` and `verdict` summary columns stay plaintext by
+design: they are public token facts, and the history sidebar reads them
+without touching the encrypted payloads.
+
+When `DATA_ENCRYPTION_KEY` is unset, payloads are stored as plaintext so
+the app runs with zero extra setup; production deployments should set a
+key. Generate one with `openssl rand -base64 32` and keep the same key for
+the life of the database — scans saved with a key can only be read back
+with that key. Rows saved before a key was introduced (plaintext) stay
+readable after the key is set.
 
 ## How CoinGecko API is used
 

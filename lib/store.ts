@@ -5,9 +5,17 @@
 // Backend is Turso when TURSO_DATABASE_URL is set, otherwise a local SQLite
 // file (via @libsql/client `file:` URLs), so judges can run the app with
 // zero extra setup.
+//
+// Encryption at rest: when DATA_ENCRYPTION_KEY is set, the four payload
+// columns (CoinGecko token/pools JSON, Solana JSON, memo JSON) are stored
+// AES-256-GCM encrypted (see lib/crypto.ts) and decrypted transparently on
+// read. Legacy plaintext rows stay readable. The symbol/name/verdict
+// summary columns stay plaintext by design — they are public token facts,
+// and the history sidebar reads them without touching the payloads.
 import { createClient, type Client } from "@libsql/client";
 import fs from "node:fs";
 import path from "node:path";
+import { decryptPayload, encryptPayload } from "./crypto";
 
 let client: Client | null = null;
 
@@ -53,20 +61,44 @@ async function doInitDb(): Promise<void> {
     coingecko_pools_json TEXT,
     solana_json TEXT,
     memo_json TEXT,
-    fingerprint TEXT
+    fingerprint TEXT,
+    symbol TEXT,
+    name TEXT,
+    verdict TEXT
   )`);
-  // Migration for databases created before the fingerprint column existed.
+  // Migrations for databases created before these columns existed.
   const cols = await db.execute(`PRAGMA table_info(scans)`);
-  const hasFingerprint = cols.rows.some(
-    (r) => (r as unknown as { name?: string }).name === "fingerprint",
+  const existing = new Set(
+    cols.rows.map((r) => (r as unknown as { name?: string }).name),
   );
-  if (!hasFingerprint) {
-    await db.execute(`ALTER TABLE scans ADD COLUMN fingerprint TEXT`);
+  for (const column of ["fingerprint", "symbol", "name", "verdict"]) {
+    if (!existing.has(column)) {
+      await db.execute(`ALTER TABLE scans ADD COLUMN ${column} TEXT`);
+    }
   }
   // History sidebar + recent-scan cache lookups.
   await db.execute(
     `CREATE INDEX IF NOT EXISTS idx_scans_token_id ON scans (token_address, id DESC)`,
   );
+  // One-time backfill of the plaintext summary columns for rows saved before
+  // they existed. Only plaintext payloads can be read this way — encrypted
+  // rows (enc:v1: prefix) always carry their summary columns from save time.
+  await db.execute(`UPDATE scans SET
+      symbol = COALESCE(symbol, CASE
+        WHEN coingecko_token_json NOT LIKE 'enc:v1:%'
+        THEN json_extract(coingecko_token_json, '$.data.attributes.symbol')
+      END),
+      name = COALESCE(name, CASE
+        WHEN coingecko_token_json NOT LIKE 'enc:v1:%'
+        THEN json_extract(coingecko_token_json, '$.data.attributes.name')
+      END),
+      verdict = COALESCE(verdict, CASE
+        WHEN memo_json NOT LIKE 'enc:v1:%'
+        THEN json_extract(memo_json, '$.verdict')
+      END)
+    WHERE (symbol IS NULL AND coingecko_token_json NOT LIKE 'enc:v1:%')
+       OR (name IS NULL AND coingecko_token_json NOT LIKE 'enc:v1:%')
+       OR (verdict IS NULL AND memo_json NOT LIKE 'enc:v1:%')`);
 }
 
 export async function saveScan(input: {
@@ -75,18 +107,22 @@ export async function saveScan(input: {
   coingeckoPoolsJson: string;
   solanaJson: string;
   fingerprint: string | null;
+  symbol: string | null;
+  name: string | null;
 }): Promise<number> {
   const db = getDb();
   const res = await db.execute({
-    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint)
-          VALUES (?, ?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO scans (token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, fingerprint, symbol, name)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.tokenAddress,
       new Date().toISOString(),
-      input.coingeckoTokenJson,
-      input.coingeckoPoolsJson,
-      input.solanaJson,
+      encryptPayload(input.coingeckoTokenJson),
+      encryptPayload(input.coingeckoPoolsJson),
+      encryptPayload(input.solanaJson),
       input.fingerprint,
+      input.symbol,
+      input.name,
     ],
   });
   return Number(res.lastInsertRowid);
@@ -101,25 +137,44 @@ export interface StoredScan {
   solana_json: string | null;
   memo_json: string | null;
   fingerprint: string | null;
+  symbol: string | null;
+  name: string | null;
+  verdict: string | null;
+}
+
+const SCAN_COLUMNS =
+  "id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint, symbol, name, verdict";
+
+/** Decrypt the payload columns of a stored row in place. */
+function decryptRow(row: StoredScan): StoredScan {
+  row.coingecko_token_json = decryptPayload(row.coingecko_token_json);
+  row.coingecko_pools_json = decryptPayload(row.coingecko_pools_json);
+  row.solana_json = decryptPayload(row.solana_json);
+  row.memo_json = decryptPayload(row.memo_json);
+  return row;
 }
 
 export async function getScan(id: number): Promise<StoredScan | null> {
   const db = getDb();
   const res = await db.execute({
-    sql: `SELECT id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint
+    sql: `SELECT ${SCAN_COLUMNS}
           FROM scans WHERE id = ?`,
     args: [id],
   });
   const row = res.rows[0];
   if (!row) return null;
-  return row as unknown as StoredScan;
+  return decryptRow(row as unknown as StoredScan);
 }
 
-export async function saveScanMemo(id: number, memoJson: string): Promise<void> {
+export async function saveScanMemo(
+  id: number,
+  memoJson: string,
+  verdict: string | null,
+): Promise<void> {
   const db = getDb();
   await db.execute({
-    sql: `UPDATE scans SET memo_json = ? WHERE id = ?`,
-    args: [memoJson, id],
+    sql: `UPDATE scans SET memo_json = ?, verdict = ? WHERE id = ?`,
+    args: [encryptPayload(memoJson), verdict, id],
   });
 }
 
@@ -133,16 +188,13 @@ export interface ScanSummary {
 }
 
 /**
- * History sidebar list. Summary fields are extracted in SQL with
- * json_extract so the large raw JSON columns never leave the database.
+ * History sidebar list. Reads only the plaintext summary columns, so the
+ * large (possibly encrypted) payload columns never leave the database.
  */
 export async function listRecentScans(limit = 50): Promise<ScanSummary[]> {
   const db = getDb();
   const res = await db.execute({
-    sql: `SELECT id, token_address, created_at,
-            json_extract(coingecko_token_json, '$.data.attributes.symbol') AS symbol,
-            json_extract(coingecko_token_json, '$.data.attributes.name') AS name,
-            json_extract(memo_json, '$.verdict') AS verdict
+    sql: `SELECT id, token_address, created_at, symbol, name, verdict
           FROM scans
           WHERE memo_json IS NOT NULL
           ORDER BY id DESC
@@ -158,7 +210,7 @@ export async function getLatestScanForToken(
 ): Promise<StoredScan | null> {
   const db = getDb();
   const res = await db.execute({
-    sql: `SELECT id, token_address, created_at, coingecko_token_json, coingecko_pools_json, solana_json, memo_json, fingerprint
+    sql: `SELECT ${SCAN_COLUMNS}
           FROM scans
           WHERE token_address = ? AND memo_json IS NOT NULL
           ORDER BY id DESC
@@ -166,5 +218,5 @@ export async function getLatestScanForToken(
     args: [tokenAddress],
   });
   const row = res.rows[0];
-  return row ? (row as unknown as StoredScan) : null;
+  return row ? decryptRow(row as unknown as StoredScan) : null;
 }
